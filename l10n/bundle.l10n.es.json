@@ -180,5 +180,6 @@
   "it was being rewritten while it was copied": "se estaba reescribiendo mientras se copiaba",
   "The copy of {0} has no readable version.": "La copia de {0} no tiene ninguna versión legible.",
   "{0} (no longer on disk)": "{0} (ya no está en el disco)",
-  "Another window took over the vault, so this backup stopped. What was copied is kept: back up again to finish.": "Otra ventana se ha quedado con el almacén y esta copia se ha parado. Lo ya copiado se conserva: vuelve a copiar para terminar."
+  "Another window took over the vault, so this backup stopped. What was copied is kept: back up again to finish.": "Otra ventana se ha quedado con el almacén y esta copia se ha parado. Lo ya copiado se conserva: vuelve a copiar para terminar.",
+  "Files whose newest copy is damaged or unfinished: {0}. An earlier one will be restored.": "Ficheros cuya copia más reciente está dañada o a medias: {0}. Se restaurará una anterior."
 }

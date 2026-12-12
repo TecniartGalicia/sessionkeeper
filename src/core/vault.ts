@@ -38,6 +38,11 @@ export interface PartState {
   updatedAt: string;
   /** `mtime` del original en la última comprobación: si no ha cambiado, no hace falta releerlo. */
   sourceMtimeMs?: number;
+  /**
+   * La copia de un fichero de varios bloques está a medias: se puso tras un bloque intermedio y
+   * se quita al comprobarla entera. Si aparece al abrir es que el proceso murió por el camino.
+   */
+  unverified?: boolean;
   /** Puesto a true cuando se abre una generación posterior; la cerrada sigue restaurable. */
   closed: boolean;
 }
@@ -66,7 +71,7 @@ export const FILE_MODE = 0o600;
 
 const RETRYABLE = new Set(['EPERM', 'EACCES', 'EBUSY', 'ENOTEMPTY']);
 
-function sleepBusy(ms: number): void {
+export function sleepBusy(ms: number): void {
   const until = Date.now() + ms;
   while (Date.now() < until) {
     /* espera activa: son decenas de milisegundos y no hay await en esta capa */
@@ -241,43 +246,24 @@ export function sessionDir(vaultRoot: string, session: DiscoveredSession): strin
  * completa tiene que caber aunque `LongPathsEnabled` esté desactivado (hallazgo T-11).
  */
 export function partDirName(rel: string): string {
-  const flat = flatName(rel);
+  const flat = rel.replace(/[\\/]/g, '__');
   return flat.length <= 48 && !isAmbiguous(rel, flat) ? flat : `${flat.slice(0, 40)}-${sha256(rel).slice(0, 8)}`;
 }
 
-function flatName(rel: string): string {
-  return rel.replace(/[\\/]/g, '__');
-}
-
-/** `a/b.md` y `a__b.md` son ficheros distintos con el mismo nombre aplanado. */
-function isAmbiguous(rel: string, flat: string): boolean {
-  return rel.includes('__') || flat.includes('___');
-}
+/** Lo único que copiaban las versiones anteriores a la 0.3: su nombre no puede cambiar nunca. */
+const LEGACY_REL = /^(?:subagents|tool-results)\/[^/]+$/;
 
 /**
- * Carpeta de una parte dentro de la de su sesión. Las versiones anteriores no distinguían los
- * nombres ambiguos: si la copia que hay con el nombre antiguo es de esta parte, se sigue ahí.
+ * `a/b.md` y `a__b.md` son ficheros distintos con el mismo nombre aplanado. Se separan con un
+ * hash, salvo lo que ya se copiaba antes, que conserva su carpeta para que la 0.2.2 la encuentre:
+ * son los demás los que se apartan de esos nombres.
  */
-export function partDirIn(dir: string, rel: string): string {
-  const parts = path.join(dir, 'parts');
-  const current = path.join(parts, partDirName(rel));
-  const flat = flatName(rel);
-  if (flat.length <= 48 && isAmbiguous(rel, flat) && !fs.existsSync(current)) {
-    const old = path.join(parts, flat);
-    try {
-      const generation = latestGeneration(old);
-      if (generation && readJson<PartState>(statePath(old, generation))?.rel === rel) {
-        return old;
-      }
-    } catch {
-      /* ilegible: se empieza en la carpeta nueva y la antigua se queda como está */
-    }
-  }
-  return current;
+function isAmbiguous(rel: string, flat: string): boolean {
+  return !LEGACY_REL.test(rel) && (rel.includes('__') || flat.includes('___') || /^(?:subagents|tool-results)__/.test(flat));
 }
 
 export function partDir(vaultRoot: string, session: DiscoveredSession, rel: string): string {
-  return partDirIn(sessionDir(vaultRoot, session), rel);
+  return path.join(sessionDir(vaultRoot, session), 'parts', partDirName(rel));
 }
 
 export function generationDir(base: string, generation: number): string {

@@ -1,7 +1,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { t } from './i18n';
-import { CorruptJsonError, readJson, writeAtomic } from './vault';
+import { CorruptJsonError, readJson, sleepBusy, writeAtomic } from './vault';
 
 /**
  * Lock del almacén entre ventanas de VS Code.
@@ -47,19 +47,27 @@ function alive(pid: number): boolean {
   }
 }
 
-/** En Windows, crear un fichero que otro está borrando en ese instante da estos en vez de EEXIST. */
-const BUSY = new Set(['EEXIST', 'EPERM', 'EACCES', 'EBUSY']);
+/** Lo que da Windows en vez de EEXIST o ENOENT mientras otro está borrando ese mismo fichero. */
+function isBusy(err: unknown): boolean {
+  return ['EPERM', 'EACCES', 'EBUSY'].includes((err as NodeJS.ErrnoException).code ?? '');
+}
 
 /** Creación exclusiva. Falso si ya existe. */
 function createExclusive(file: string, body: string): boolean {
-  let fd: number;
-  try {
-    fd = fs.openSync(file, 'wx');
-  } catch (err) {
-    if (BUSY.has((err as NodeJS.ErrnoException).code ?? '') && fs.existsSync(file)) {
-      return false;
+  let fd: number | undefined;
+  for (let attempt = 1; fd === undefined; attempt++) {
+    try {
+      fd = fs.openSync(file, 'wx');
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'EEXIST') {
+        return false;
+      }
+      // Si no se pasa en unas centésimas no era eso: la carpeta no deja escribir, y hay que decirlo.
+      if (!isBusy(err) || attempt === 5) {
+        throw err;
+      }
+      sleepBusy(10 * attempt);
     }
-    throw err;
   }
   try {
     fs.writeFileSync(fd, body);
@@ -79,7 +87,7 @@ function ageOf(file: string): number {
   }
 }
 
-const UNKNOWN: LockData = { pid: 0, host: '?', takenAt: '', heartbeatMs: 0 };
+export const UNKNOWN_OWNER: LockData = { pid: 0, host: '?', takenAt: '', heartbeatMs: 0 };
 
 /** Quién tiene el lock de verdad, o nadie si está libre, abandonado o ilegible desde hace rato. */
 function currentOwner(file: string, now: number): LockData | undefined {
@@ -88,7 +96,10 @@ function currentOwner(file: string, now: number): LockData | undefined {
     current = readJson<LockData>(file);
   } catch (err) {
     if (err instanceof CorruptJsonError) {
-      return ageOf(file) < UNREADABLE_GRACE_MS ? UNKNOWN : undefined;
+      return ageOf(file) < UNREADABLE_GRACE_MS ? UNKNOWN_OWNER : undefined;
+    }
+    if (isBusy(err)) {
+      return UNKNOWN_OWNER; // alguien lo está soltando o renovando en este instante
     }
     throw err;
   }
@@ -124,7 +135,7 @@ export function acquireLock(vaultRoot: string, host: string, now = Date.now()): 
     fs.rmSync(takeover, { force: true });
   }
   if (!createExclusive(takeover, body)) {
-    throw new LockedError(UNKNOWN);
+    throw new LockedError(UNKNOWN_OWNER);
   }
   try {
     const again = currentOwner(file, Date.now());
@@ -133,7 +144,7 @@ export function acquireLock(vaultRoot: string, host: string, now = Date.now()): 
     }
     fs.rmSync(file, { force: true });
     if (!createExclusive(file, body)) {
-      throw new LockedError(UNKNOWN);
+      throw new LockedError(UNKNOWN_OWNER);
     }
   } finally {
     fs.rmSync(takeover, { force: true });

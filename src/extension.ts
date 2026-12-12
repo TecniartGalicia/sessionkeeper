@@ -349,6 +349,10 @@ async function confirmRestore(
       : []),
     l10n.t('Folder: {0}', path.dirname(main.target)),
   ];
+  const outdated = toWrite.filter((p) => p.outdated).length;
+  if (outdated) {
+    detail.push(l10n.t('Files whose newest copy is damaged or unfinished: {0}. An earlier one will be restored.', outdated));
+  }
   if (isMemory(session)) {
     // Una nota que falta puede haberse borrado a propósito: que se vea cuáles van a volver.
     const names = toWrite.map((p) => (p.exists ? p.rel : l10n.t('{0} (no longer on disk)', p.rel)));

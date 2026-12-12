@@ -7,7 +7,7 @@ import { readRange, sha256 } from './hash';
 import { t } from './i18n';
 import { canonicalPartPath, claudeLiveSessionsDir, type Env } from './paths';
 import { latestReadable } from './stateCache';
-import { DIR_MODE, FILE_MODE, partDir, writeAtomic } from './vault';
+import { DIR_MODE, FILE_MODE, latestGeneration, partDir, writeAtomic } from './vault';
 
 export interface LiveCheck {
   readonly live: boolean;
@@ -79,6 +79,8 @@ export interface RestorePlan {
   readonly exists: boolean;
   /** Y es byte a byte lo mismo que la copia: no hay nada que escribir. */
   readonly identical: boolean;
+  /** Hay una copia más reciente, pero está dañada o a medias: esta es la anterior. */
+  readonly outdated: boolean;
 }
 
 export interface RestoreOptions {
@@ -161,6 +163,7 @@ export async function planRestore(
       bytes: copy.state.copiedBytes,
       exists,
       identical,
+      outdated: generation === undefined && latestGeneration(copy.base) > copy.state.generation,
     });
   }
   if (!plans.length || (!isMemory(session) && !plans.some((p) => p.rel === MAIN_REL))) {

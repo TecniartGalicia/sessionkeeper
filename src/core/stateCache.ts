@@ -39,21 +39,29 @@ function cachedReader<T>(): CachedReader<T> {
 
 export const readStateCached = cachedReader<PartState>();
 
-/**
- * La versión más reciente que se puede restaurar. No siempre es la última carpeta: si el disco
- * se llenó justo al abrir una versión nueva, esa está vacía y la buena es la anterior.
- */
-export function latestReadable(base: string): Readonly<PartState> | undefined {
+/** Las versiones que se pueden restaurar, de la más reciente a la más antigua. */
+export function readableVersions(base: string): Readonly<PartState>[] {
+  const all: Readonly<PartState>[] = [];
   for (const generation of generationsOf(base).reverse()) {
     try {
       const state = readStateCached(statePath(base, generation));
       if (state && state.copiedBytes > 0) {
-        return state;
+        all.push(state);
       }
     } catch {
-      /* ilegible: se prueba con la anterior */
+      /* ilegible: quedan las demás */
     }
   }
-  return undefined;
+  // Una copia cortada a medias solo cuenta si no hay nada mejor.
+  const whole = all.filter((s) => !s.unverified);
+  return whole.length ? whole : all;
+}
+
+/**
+ * La más reciente de ellas. No siempre es la última carpeta: si el disco se llenó justo al abrir
+ * una versión nueva, esa está vacía y la buena es la anterior.
+ */
+export function latestReadable(base: string): Readonly<PartState> | undefined {
+  return readableVersions(base)[0];
 }
 export const readMetaCached = cachedReader<SessionMeta>();

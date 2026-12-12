@@ -1,7 +1,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { MEMORY_ID } from '../core/discover';
-import { LockedError } from '../core/lock';
+import { LockedError, UNKNOWN_OWNER } from '../core/lock';
 import { claudeProjectsDir, codexSessionsDir, isSessionId } from '../core/paths';
 import { formatBytes, needsBackup } from '../core/status';
 import { log } from '../vscode/env';
@@ -296,6 +296,10 @@ export class AutoBackup {
     log(`auto: ${outcome.sessions} sessions, ${formatBytes(outcome.bytesCopied)}`);
     for (const failure of outcome.errors) {
       log(`auto ERROR: ${failure}`);
+    }
+    if (outcome.stopped === 'lock') {
+      // Nos han relevado a media copia: lo que falte se reintenta como si hubiera estado ocupado.
+      throw new LockedError(UNKNOWN_OWNER);
     }
     if (!this.stopped) {
       this.hooks.onOutcome(outcome);

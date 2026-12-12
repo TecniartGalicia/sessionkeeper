@@ -21,6 +21,12 @@ export function readRange(file: string, start: number, length: number): Buffer {
   }
 }
 
+/** Lee por trozos con el fichero abierto una sola vez. Hay que cerrarlo. */
+export function openForRanges(file: string): { read(start: number, length: number): Buffer; close(): void } {
+  const fd = fs.openSync(file, 'r');
+  return { read: (start, length) => readFrom(fd, start, length), close: () => fs.closeSync(fd) };
+}
+
 function readFrom(fd: number, start: number, length: number): Buffer {
   const buf = Buffer.alloc(length);
   const read = length > 0 ? fs.readSync(fd, buf, 0, length, start) : 0;

@@ -4,13 +4,13 @@ import { promisify } from 'util';
 import { gunzip, gzip } from 'zlib';
 import type { Breathe } from './breathe';
 import { isMemory, MAIN_REL, type DiscoveredSession, type SessionPart } from './discover';
-import { probeBuffer, probeFile, readRange, safeCutOffset, sha256 } from './hash';
+import { openForRanges, probeBuffer, probeFile, readRange, safeCutOffset, sha256 } from './hash';
 import { t } from './i18n';
-import { latestReadable, readStateCached } from './stateCache';
+import { latestReadable, readableVersions, readStateCached } from './stateCache';
 import {
   chunkPath,
   CorruptJsonError,
-  generationsOf,
+  generationDir,
   GZIP_LEVEL,
   latestGeneration,
   partDir,
@@ -64,7 +64,7 @@ export interface BackupHooks {
  * tocado desde que se copió.
  */
 export function isUnchanged(source: { size: number; mtimeMs: number }, state: Readonly<PartState>): boolean {
-  if (source.size !== state.copiedBytes) {
+  if (source.size !== state.copiedBytes || state.unverified) {
     return false;
   }
   return state.sourceMtimeMs !== undefined
@@ -77,13 +77,18 @@ const FULL_CHECK_BYTES = 8 * 1024 * 1024;
 
 /** ¿Sigue el original teniendo, byte a byte, lo que guardan estos trozos? */
 async function stillMatches(file: string, chunks: readonly ChunkRecord[], breathe?: Breathe): Promise<boolean> {
-  for (const chunk of chunks) {
-    if (sha256(readRange(file, chunk.from, chunk.to - chunk.from)) !== chunk.sha256) {
-      return false;
+  const source = openForRanges(file);
+  try {
+    for (const chunk of chunks) {
+      if (sha256(source.read(chunk.from, chunk.to - chunk.from)) !== chunk.sha256) {
+        return false;
+      }
+      await breathe?.();
     }
-    await breathe?.();
+    return true;
+  } finally {
+    source.close();
   }
-  return true;
 }
 
 /**
@@ -130,7 +135,8 @@ export async function planPart(
     return rewritten(t('the middle changed'));
   }
   // Que haya cambiado la fecha y no el tamaño tampoco es crecer: también se mira entero.
-  const growsOnly = rel.endsWith('.jsonl') && size > state.copiedBytes && state.copiedBytes > FULL_CHECK_BYTES;
+  const growsOnly =
+    rel.endsWith('.jsonl') && size > state.copiedBytes && state.copiedBytes > FULL_CHECK_BYTES && !state.unverified;
   if (!growsOnly && !(await stillMatches(sourcePath, state.chunks, breathe))) {
     return rewritten(t('the middle changed'));
   }
@@ -219,8 +225,8 @@ async function copyPart(
     return { ...nothing, action: 'missing', generation, reason: plan.reason };
   }
   if (plan.action === 'skip') {
-    if (state && state.sourceMtimeMs !== source.mtimeMs && state.copiedBytes === source.size) {
-      saveState(base, { ...state, sourceMtimeMs: source.mtimeMs });
+    if (state && state.copiedBytes === source.size && !isUnchanged(source, { ...state, updatedAt: '' })) {
+      saveState(base, { ...state, sourceMtimeMs: source.mtimeMs, unverified: undefined });
     }
     return { ...nothing, action: 'skip', generation, reason: plan.reason };
   }
@@ -255,6 +261,7 @@ async function copyPart(
   let chunks: ChunkRecord[] = [...before.chunks];
   let copied = 0;
   let stored = 0;
+  let current: PartState | undefined;
 
   // Se avanza por bloques y se persiste el estado tras cada uno: así la primera copia de un
   // fichero de 324 MB no se lee de golpe (el criterio de memoria es 300 MB de RSS para TODO
@@ -290,7 +297,7 @@ async function copyPart(
     chunks = [...chunks, { n, from, to, sha256: sha256(payload) }];
     // La mayoría de los ficheros caben en un bloque: releerlos sería abrir miles de veces de más.
     const probes = from === 0 ? probeBuffer(payload) : probeFile(part.path, to);
-    saveState(base, {
+    current = {
       formatVersion: VAULT_FORMAT,
       rel: part.rel,
       generation,
@@ -302,7 +309,12 @@ async function copyPart(
       updatedAt: new Date().toISOString(),
       sourceMtimeMs: source.mtimeMs,
       closed: false,
-    });
+    };
+    if (to < size) {
+      // Las huellas salen del fichero de ahora y el trozo, del de hace un momento: si el proceso
+      // muere aquí, la marca obliga a compararlo entero antes de seguir.
+      saveState(base, { ...current, unverified: true });
+    }
 
     copied += usable;
     stored += packed.length;
@@ -317,8 +329,14 @@ async function copyPart(
   // Los bloques se leen en momentos distintos. Si el fichero se ha tocado mientras tanto puede
   // ser que haya crecido, que es lo normal, o que se haya reescrito: entonces lo copiado es
   // mitad de uno y mitad de otro, y no vale. Se vuelve a donde se estaba.
-  if (copied > 0 && touchedSince(part.path, source) && !(await stillMatches(part.path, chunks, hooks.breathe))) {
-    saveState(base, before);
+  if (current && touchedSince(part.path, source) && !(await stillMatches(part.path, chunks, hooks.breathe))) {
+    if (before.copiedBytes > 0) {
+      saveState(base, before);
+    } else {
+      // Nada que conservar, y una versión vacía sería la «última» para la 0.2.2.
+      fs.rmSync(generationDir(base, generation), { recursive: true, force: true });
+    }
+    hooks.onStored?.(-stored);
     return {
       ...nothing,
       storedBytes: stored,
@@ -329,9 +347,10 @@ async function copyPart(
     };
   }
 
-  if (copied === 0) {
+  if (!current) {
     return { ...nothing, action: 'wait', generation, reason: t('no complete line yet') };
   }
+  saveState(base, current);
 
   // El motivo viaja con el resultado: es lo que el informe le enseña al usuario cuando
   // una sesión rota de generación ("la cabecera ha cambiado", "el fichero ha encogido").
@@ -528,17 +547,9 @@ export interface PartVersion {
 
 /** Versiones guardadas de una parte, de la más reciente a la más antigua. */
 export function partVersions(vaultRoot: string, session: DiscoveredSession, rel: string): PartVersion[] {
-  const base = partDir(vaultRoot, session, rel);
-  const out: PartVersion[] = [];
-  for (const generation of generationsOf(base).reverse()) {
-    try {
-      const state = readStateCached(statePath(base, generation));
-      if (state && state.copiedBytes > 0) {
-        out.push({ generation, bytes: state.copiedBytes, updatedAt: state.updatedAt });
-      }
-    } catch {
-      /* una versión ilegible no impide ofrecer las demás */
-    }
-  }
-  return out;
+  return readableVersions(partDir(vaultRoot, session, rel)).map((state) => ({
+    generation: state.generation,
+    bytes: state.copiedBytes,
+    updatedAt: state.updatedAt,
+  }));
 }

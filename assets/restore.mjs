@@ -120,14 +120,20 @@ for (const provider of dirs(vault)) {
           .sort((a, b) => a - b);
         // La más reciente que se pueda leer: si el disco se llenó justo al abrir una versión
         // nueva, esa carpeta está vacía y la buena es la anterior.
-        const readable = gens.filter((gen) => {
+        const readable = [];
+        const unfinished = [];
+        for (const gen of gens) {
           try {
-            return JSON.parse(fs.readFileSync(long(stateOf(partDir, gen)), 'utf8')).copiedBytes > 0;
+            const state = JSON.parse(fs.readFileSync(long(stateOf(partDir, gen)), 'utf8'));
+            if (state.copiedBytes > 0) (state.unverified ? unfinished : readable).push(gen);
           } catch {
-            return false;
+            /* ilegible: quedan las demás */
           }
-        });
-        const latest = readable[readable.length - 1] ?? gens[gens.length - 1];
+        }
+        const latest = readable.at(-1) ?? unfinished.at(-1) ?? gens.at(-1);
+        if (latest !== gens.at(-1) && !all) {
+          console.error('NOTE: the newest copy of ' + partDir + ' is damaged or unfinished; recovering version ' + latest);
+        }
         for (const gen of all ? gens : gens.length ? [latest] : []) {
           const genDir = path.dirname(stateOf(partDir, gen));
           try {

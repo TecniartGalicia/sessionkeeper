@@ -3,7 +3,7 @@ import * as path from 'path';
 import type { Breathe } from './breathe';
 import { kindOf, isMemory, sessionKey, type DiscoveredSession, type Provider, type SessionPart } from './discover';
 import { latestReadable, readMetaCached } from './stateCache';
-import { partDirIn, sessionDir, type SessionMeta } from './vault';
+import { partDirName, sessionDir, type SessionMeta } from './vault';
 
 /**
  * Enumera lo que hay **en el almacén**, no en el disco del usuario.
@@ -154,7 +154,7 @@ export async function mergeWithVault(
         continue;
       }
       await breathe?.();
-      const part = partFromVault(entry, partDirIn(entry.dir, known.rel));
+      const part = partFromVault(entry, path.join(entry.dir, 'parts', partDirName(known.rel)));
       if (part?.gone && part.rel === known.rel) {
         gone.push(part);
       }

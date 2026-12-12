@@ -3,7 +3,7 @@ import * as assert from 'assert';
 import { execFileSync, spawn } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
-import { backupSession, generationState, rebuildPart } from '../../core/backup';
+import { backupSession, generationState, partVersions, rebuildPart } from '../../core/backup';
 import { discoverClaude, type DiscoveredSession } from '../../core/discover';
 import { acquireLock, LockedError } from '../../core/lock';
 import { restoreSession } from '../../core/restore';
@@ -123,6 +123,61 @@ describe('resistencia', function () {
       assert.ok((await rebuildPart(box.vault, s, 'main.jsonl')).equals(good), 'se sigue pudiendo volver a la buena');
     });
 
+    it('si el proceso muere a media copia de algo reescrito, la siguiente lo descubre', async () => {
+      const file = writeSession(box, SLUG, ID);
+      fs.writeFileSync(file, rows('a'));
+      const s = await session();
+      // Un corte se imita lanzando desde donde ya no se puede comprobar nada más.
+      let blocks = 0;
+      const result = await backupSession(box.vault, s, {
+        onProgress: () => {
+          blocks++;
+          if (blocks === 1) {
+            fs.writeFileSync(file, rows('b') + rows('c'));
+          }
+          if (blocks === 2) {
+            throw new Error('corte');
+          }
+        },
+      });
+      assert.strictEqual(result.parts[0].action, 'error');
+      assert.strictEqual(generationState(box.vault, s, 'main.jsonl').state.unverified, true);
+      await backupSession(box.vault, await session());
+      await copyIsExact('main.jsonl', file);
+      assert.strictEqual(generationState(box.vault, s, 'main.jsonl').state.unverified, undefined);
+      assert.strictEqual(partVersions(box.vault, s, 'main.jsonl').length, 1, 'la mezcla no se ofrece como versión');
+    });
+
+    it('si muere a media copia y nada cambió, sigue donde estaba', async () => {
+      const file = writeSession(box, SLUG, ID);
+      fs.writeFileSync(file, rows('a'));
+      let copied = 0;
+      await backupSession(box.vault, await session(), {
+        onProgress: () => {
+          throw new Error('corte');
+        },
+      });
+      const rest = await backupSession(box.vault, await session());
+      copied = rest.bytesCopied;
+      assert.strictEqual(rest.parts[0].action, 'append');
+      assert.ok(copied < fs.statSync(file).size, 'sin repetir el primer bloque');
+      await copyIsExact('main.jsonl', file);
+    });
+
+    it('un intento fallido no deja una versión vacía ni cuenta como espacio usado', async () => {
+      const file = writeSession(box, SLUG, ID);
+      fs.writeFileSync(file, rows('a'));
+      const s = await session();
+      let n = 0;
+      let stored = 0;
+      await backupSession(box.vault, s, {
+        onProgress: () => fs.writeFileSync(file, rows(String(n++ % 10))),
+        onStored: (bytes) => (stored += bytes),
+      });
+      assert.deepStrictEqual(fs.readdirSync(partDir(box.vault, s, 'main.jsonl')), []);
+      assert.strictEqual(stored, 0);
+    });
+
     it('si solo crece, vale lo copiado y lo nuevo entra en la siguiente', async () => {
       const file = writeSession(box, SLUG, ID);
       fs.writeFileSync(file, rows('a'));
@@ -185,6 +240,13 @@ describe('resistencia', function () {
       assert.deepStrictEqual(fs.readFileSync(result.target), original);
     });
 
+    it('y al restaurar dice que no es la más reciente', async () => {
+      await openEmptyVersion();
+      const { views } = await keeper().discover();
+      const [plan] = await keeper().planRestore(views[0].session);
+      assert.strictEqual(plan.outdated, true);
+    });
+
     it('tampoco para el script de rescate', async () => {
       const original = await openEmptyVersion();
       const root = keeper().vaultRoot;
@@ -235,18 +297,13 @@ describe('resistencia', function () {
       assert.notStrictEqual(partDirName('a_/b'), partDirName('a/_b'));
     });
 
-    it('sigue en la carpeta antigua si la copia de la 0.2 está allí', async () => {
-      const file = write(path.join(project, ID, 'tool-results', 'mcp__x.txt'), 'uno\n');
-      writeSession(box, SLUG, ID);
-      const rel = 'tool-results/mcp__x.txt';
-      await backupSession(box.vault, await session());
-      const current = partDir(box.vault, await session(), rel);
-      const old = path.join(path.dirname(current), 'tool-results__mcp__x.txt');
-      fs.renameSync(current, old);
-      assert.strictEqual(partDir(box.vault, await session(), rel), old);
-      fs.appendFileSync(file, 'dos\n');
-      const result = await backupSession(box.vault, await session());
-      assert.strictEqual(result.parts.find((p) => p.rel === rel)?.action, 'append');
+    it('lo que ya copiaba la 0.2 no cambia de carpeta, y lo demás se aparta', () => {
+      const flat = (rel: string): string => rel.replace(/\//g, '__');
+      for (const rel of ['main.jsonl', 'tool-results/mcp__srv__x.txt', 'subagents/agent-_1.jsonl', 'subagents/a__b']) {
+        assert.strictEqual(partDirName(rel), flat(rel));
+      }
+      const names = ['subagents/a__b', 'subagents/a/b', 'subagents__a__b', 'subagents__a/b', 'x/y', 'x__y'].map(partDirName);
+      assert.strictEqual(new Set(names).size, names.length, names.join(' '));
     });
 
     it('el resto de una restauración cortada no pasa a formar parte de la sesión', async () => {
@@ -404,6 +461,29 @@ describe('resistencia', function () {
       auto.dispose();
       Keeper.prototype.backup = original;
       await new Promise((r) => setTimeout(r, 200));
+    }
+  });
+
+  it('la vigilancia reintenta si la relevan a media copia', async () => {
+    writeSession(box, SLUG, ID);
+    const original = Keeper.prototype.backup;
+    let calls = 0;
+    Keeper.prototype.backup = async function (this: Keeper, ...args: Parameters<typeof original>) {
+      const empty = { sessions: 0, bytesCopied: 0, rotated: [], waiting: 0, secrets: [], errors: [] };
+      return ++calls === 1 ? { ...empty, stopped: 'lock' as const } : original.apply(this, args);
+    };
+    const hooks = { onDone: () => undefined, onOutcome: () => undefined };
+    const auto = new AutoBackup(() => keeper(), hooks, { quietMs: 50, maxWaitMs: 400, intervalMs: 600_000 });
+    try {
+      auto.start();
+      for (let i = 0; i < 300 && calls < 2; i++) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      assert.strictEqual(calls, 2);
+    } finally {
+      auto.dispose();
+      Keeper.prototype.backup = original;
+      await new Promise((r) => setTimeout(r, 300));
     }
   });
 
