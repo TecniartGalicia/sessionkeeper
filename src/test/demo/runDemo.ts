@@ -8,7 +8,8 @@ import { runTests } from '@vscode/test-electron';
  * abierta el tiempo suficiente para hacer capturas de la ficha. No toca nada real: el
  * `CLAUDE_CONFIG_DIR` y el almacén viven en un directorio temporal que se borra al salir.
  *
- * Uso: npm run demo  (y en paralelo, el script de captura de ventana)
+ * Uso: npm run demo. Cada vez que el guion deja una marca en media/shots/.step-*, se captura el
+ * contenido de ESA ventana por el puerto de depuración: ni se ve ni sale el escritorio de nadie.
  */
 function entry(type: string, text: string, minutesAgo: number, cwd?: string): string {
   return JSON.stringify({
@@ -19,10 +20,65 @@ function entry(type: string, text: string, minutesAgo: number, cwd?: string): st
   });
 }
 
+const DEBUG_PORT = 9377;
+const SIZE = { width: 1180, height: 620 };
+const SHOTS = path.resolve(__dirname, '../../../media/shots');
+
+/** Una orden al inspector de la ventana, por su propia conexión. */
+async function inspect(method: string, params: unknown, keep?: (close: () => void) => void): Promise<{ data?: string }> {
+  const targets = (await (await fetch(`http://127.0.0.1:${DEBUG_PORT}/json`)).json()) as { type: string; url: string; webSocketDebuggerUrl: string }[];
+  const page = targets.find((t) => t.type === 'page' && t.url.includes('workbench'));
+  if (!page) {
+    throw new Error('la ventana de la demo no aparece en el inspector');
+  }
+  // `WebSocket` es global en Node 22; los tipos del proyecto son los de Node 20.
+  const Socket = (globalThis as unknown as { WebSocket: new (url: string) => any }).WebSocket;
+  const socket = new Socket(page.webSocketDebuggerUrl);
+  await new Promise((resolve, reject) => {
+    socket.onopen = resolve;
+    socket.onerror = reject;
+  });
+  const answer = new Promise<{ data?: string }>((resolve) => {
+    socket.onmessage = (e: { data: string }) => resolve((JSON.parse(e.data) as { result: { data?: string } }).result);
+  });
+  socket.send(JSON.stringify({ id: 1, method, params }));
+  const result = await answer;
+  if (keep) {
+    keep(() => socket.close());
+  } else {
+    socket.close();
+  }
+  return result;
+}
+
+/** Atiende las marcas del guion hasta que se le dice que pare. */
+async function captureSteps(stopped: () => boolean): Promise<void> {
+  let release: (() => void) | undefined;
+  while (!stopped()) {
+    await new Promise((r) => setTimeout(r, 300));
+    for (const name of fs.existsSync(SHOTS) ? fs.readdirSync(SHOTS) : []) {
+      if (!name.startsWith('.step-')) {
+        continue;
+      }
+      if (!release) {
+        // El tamaño fijo dura lo que dure esta conexión: por eso se deja abierta.
+        await inspect('Emulation.setDeviceMetricsOverride', { ...SIZE, deviceScaleFactor: 1.5, mobile: false }, (close) => (release = close));
+        await new Promise((r) => setTimeout(r, 1500));
+      }
+      const { data } = await inspect('Page.captureScreenshot', { format: 'png' });
+      fs.writeFileSync(path.join(SHOTS, `${name.slice('.step-'.length)}.png`), Buffer.from(data!, 'base64'));
+      fs.rmSync(path.join(SHOTS, name), { force: true });
+      console.log(`capturado ${name.slice('.step-'.length)}`);
+    }
+  }
+  release?.();
+}
+
 async function main(): Promise<void> {
   delete process.env.ELECTRON_RUN_AS_NODE;
 
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sk-demo-'));
+  // La ruta sale en las capturas: en Windows, la carpeta temporal lleva el nombre de la persona.
+  const tmp = fs.mkdtempSync(path.join(process.env.PUBLIC ?? os.tmpdir(), 'sk-demo-'));
   const claudeHome = path.join(tmp, 'claude');
   const vault = path.join(tmp, 'vault');
   const workspace = path.join(tmp, 'checkout-service');
@@ -75,6 +131,8 @@ async function main(): Promise<void> {
         'sessionkeeper.vaultPath': vault,
         'workbench.colorTheme': 'Default Dark Modern',
         'window.zoomLevel': 0,
+        'window.commandCenter': false,
+        'chat.disableAIFeatures': true,
         'workbench.startupEditor': 'none',
         'workbench.tips.enabled': false,
         'telemetry.telemetryLevel': 'off',
@@ -85,6 +143,8 @@ async function main(): Promise<void> {
     ),
   );
 
+  let finished = false;
+  const captures = captureSteps(() => finished).catch((err) => console.error('captura:', err));
   try {
     const vscodeExecutablePath = process.env.SK_VSCODE_EXE || undefined;
     await runTests({
@@ -96,10 +156,13 @@ async function main(): Promise<void> {
         `--user-data-dir=${userDataDir}`,
         '--disable-extensions',
         '--disable-workspace-trust',
+        `--remote-debugging-port=${DEBUG_PORT}`,
       ],
       extensionTestsEnv: { SK_DEMO_CLAUDE_HOME: claudeHome, SK_DEMO_VAULT: vault, SK_DEMO: '1' },
     });
   } finally {
+    finished = true;
+    await captures;
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 }

@@ -1,6 +1,6 @@
 # SessionKeeper
 
-**Your AI coding sessions, kept.** SessionKeeper takes a versioned local copy of every Claude Code session — transcript, subagent transcripts and spilled tool outputs — so that when retention, an update or a crash takes them, you still have them.
+**Your AI coding sessions, kept.** SessionKeeper takes a versioned local copy of every Claude Code session — transcript, subagents, workflows, tool outputs — and of each project's memory, so that when retention, an update or a crash takes them, you still have them.
 
 **Install:** `code --install-extension argalla.sessionkeeper` · [Marketplace](https://marketplace.visualstudio.com/items?itemName=argalla.sessionkeeper) · [Open VSX](https://open-vsx.org/extension/argalla/sessionkeeper)
 
@@ -14,29 +14,33 @@ Those transcripts are not chat logs. They are the decisions, the commands, the f
 
 ![Sessions with their backup state](https://raw.githubusercontent.com/TecniartGalicia/sessionkeeper/main/media/shots/03-huerfana.png)
 
-*The tree shows each session's state: a green shield means backed up, and the orange archive icon is a session that **no longer exists on disk** — it lives only in the vault now, and can still be restored and exported.*
+*Sessions are listed by project and by title, with the state of each one: a green shield means backed up, and the orange archive icon is a session that **no longer exists on disk** — it lives only in the vault now, and can still be restored and exported.*
 
 ![The Doctor report](https://raw.githubusercontent.com/TecniartGalicia/sessionkeeper/main/media/shots/04-doctor.png)
 
 ## What it does
 
-- **Backs up the whole session, not just the file.** A Claude Code session is `<id>.jsonl` *plus* a sibling folder with `subagents/` and `tool-results/`. Copy only the transcript and you keep something that looks complete and isn't. SessionKeeper copies all of it, and your `memory/` folder too.
+- **Backs up the whole session, not just the file.** A Claude Code session is `<id>.jsonl` *plus* a sibling folder with subagents, workflows and tool outputs, nested several levels deep. Copy only the transcript and you keep something that looks complete and isn't. SessionKeeper copies everything in there, whatever it is called, and each project's `memory/` folder too.
 - **Incrementally.** Transcripts only ever grow, so after the first copy each cycle stores just the new bytes — typically kilobytes, and a fraction of a second. If a file is rewritten or truncated instead of appended to, SessionKeeper notices (it re-checks the start, the end and probes spread through what it already copied) and starts a new version rather than corrupting the old one.
-- **Restores carefully.** It never writes over an existing file without first saving a byte-for-byte copy, it refuses to touch a session that is running right now, and it warns you that a duplicate copy in the wrong folder makes `claude --resume` report *not found*.
-- **Tells you what's at risk.** The Doctor lists what would fall outside your retention window, which sessions now exist only in the vault, how much space everything takes, and whether your transcripts contain credentials.
+- **Restores carefully.** Every chunk is checked before anything is written; files that already match are left alone; nothing is written over without first saving a byte-for-byte copy; and a session that is running right now is never touched. If a session was rewritten on disk at some point, you choose which version you want back. It also puts back single files that went missing from a session that is still there.
+- **Warns you in time.** When sessions without an up-to-date copy are a week away from the cleanup period, you get a notice in the status bar and, at most once a day, a message. You can turn it off.
+- **Tells you what's at risk.** The Doctor lists what would fall outside your retention window, which sessions now exist only in the vault, which ones have lost files, and how much space everything takes.
+- **Stays out of the way.** Copying gives the editor room to breathe, shows its progress and can be cancelled; what was already copied is kept. It stops at the vault size you set (10 GB by default) or when the disk is nearly full, and it never deletes a copy to make room.
 - **Exports to Markdown**, with credentials redacted.
 
 ## What it does not do
 
 It is not a history viewer. It shows enough to find and rescue a session — no Mermaid, no timelines, no tags. If what you want is to *browse* your history, [Codex History Viewer](https://marketplace.visualstudio.com/items?itemName=hiztam.codex-history-viewer) is free, mature and very good at exactly that; the two work fine side by side.
 
+It does not encrypt the vault: the copies are as readable as the originals. If you need them encrypted, put the vault on an encrypted drive.
+
 It does not promise that a restored session will resume. Restoring gives you the bytes back; whether the tool reopens them is the tool's call.
 
 ## Pro
 
-Everything above is free, for good. **Pro adds two things**, for a **one-time 12 €** (7 € with the code `LANZAMIENTO` until 14 September 2026):
+Everything above is free, for good. **Pro adds two things**, for a **one-time 12 €**:
 
-- **Continuous watching** — sessions get backed up while you work, without pressing anything: every change is copied within **60 seconds at the latest** (sooner, 5 s, once the session goes quiet).
+- **Continuous watching** — from the moment VS Code starts, sessions get backed up while you work, without pressing anything and without opening the view. A change waits a few seconds, or up to a minute if it is small, so that copies are not made one line at a time.
 - **Codex as a second source** — `~/.codex/sessions` alongside Claude Code.
 
 `SessionKeeper Pro: get a licence` opens the checkout ([Polar](https://polar.sh) is the merchant of record: it invoices you and handles VAT). One key activates **three** computers, and you can free a slot from your Polar customer portal.

@@ -4,7 +4,7 @@
 
 ## Qué lee SessionKeeper
 
-- `~/.claude/projects/**` (o la carpeta de `CLAUDE_CONFIG_DIR`, o la que pongas en `sessionkeeper.claudeHome`): transcripciones, subagentes, salidas grandes de herramientas y tu carpeta `memory/`.
+- `~/.claude/projects/**` (o la carpeta de `CLAUDE_CONFIG_DIR`, o la que pongas en `sessionkeeper.claudeHome`): transcripciones, todo lo que haya en la carpeta de cada sesión (subagentes, flujos de trabajo, salidas de herramientas) y la carpeta `memory/` de cada proyecto.
 - `~/.claude/settings.json` y `settings.local.json`: solo el valor `cleanupPeriodDays`, para decirte qué está en riesgo.
 - `~/.claude/sessions/*.json`: solo para comprobar si una sesión está en marcha antes de restaurarla.
 - `~/.codex/sessions/**`: solo si activas `sessionkeeper.includeCodex`.
@@ -13,7 +13,7 @@ Los lee. No los modifica.
 
 ## Qué escribe SessionKeeper
 
-- **El almacén**, en la carpeta que elijas (`sessionkeeper.vaultPath`) o en la ubicación por defecto de tu sistema. Contiene copias gzip de tus ficheros de sesión, un `meta.json` por sesión y un `gen.json` por versión.
+- **El almacén**, en la carpeta que elijas (`sessionkeeper.vaultPath`) o en la ubicación por defecto de tu sistema. Contiene copias gzip de tus ficheros de sesión, un `meta.json` por sesión (con su título, su carpeta de trabajo y dónde estaba cada fichero) y un `gen.json` por versión.
 - **El fichero que hayas pedido restaurar**, y solo después de guardar una copia byte a byte de lo que hubiera en `_pre-restore/`, dentro del almacén.
 
 Nada más. Nunca.

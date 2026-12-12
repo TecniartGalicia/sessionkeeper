@@ -320,7 +320,7 @@ describe('0.3.0', function () {
         const when = new Date(Date.now() - daysAgo * DAY);
         fs.utimesSync(file, when, when);
       };
-      at('c--uno-app', ID, 'c:\\uno\\app', 5);
+      at('c--uno-app', ID, 'C:\\uno\\app', 5);
       at('c--dos-app', OTHER, 'c:\\dos\\app', 1);
       write(path.join(projects, 'c--dos-app', 'memory', 'm.md'), 'm\n');
       const nodes = projectsOf(await views());

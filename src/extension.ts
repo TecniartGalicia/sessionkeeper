@@ -15,6 +15,7 @@ import { formatBytes } from './core/status';
 import { Keeper, type SessionView } from './service/keeper';
 import { displayTitle, formatDate, projectsOf, SessionsProvider, type Node } from './view/sessionsView';
 import { secretsNotice, warnIfStopped } from './view/outcome';
+import { Reports } from './view/reports';
 import { RiskMonitor } from './view/riskMonitor';
 import { ProFeatures } from './pro/features';
 import { isPro } from './pro/licenseService';
@@ -74,6 +75,7 @@ export function activate(context: vscode.ExtensionContext): void {
 
   const provider = new SessionsProvider(keeper, log);
   const tree = vscode.window.createTreeView('sessionkeeper.sessions', { treeDataProvider: provider });
+  const reports = new Reports();
   let stale = false;
   const refreshInBackground = (request = {}): void => {
     if (!tree.visible) {
@@ -86,6 +88,7 @@ export function activate(context: vscode.ExtensionContext): void {
   context.subscriptions.push(
     provider,
     tree,
+    reports,
     tree.onDidChangeVisibility(({ visible }) => {
       if (visible && stale) {
         stale = false;
@@ -97,9 +100,9 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand('sessionkeeper.backupSession', wrap('backupSession', (node: Node) => backupOne(provider, node))),
     vscode.commands.registerCommand('sessionkeeper.restoreSession', wrap('restoreSession', (node: Node) => restore(provider, node))),
     vscode.commands.registerCommand('sessionkeeper.exportSession', wrap('exportSession', (node: Node) => exportOne(provider, node))),
-    vscode.commands.registerCommand('sessionkeeper.doctor', wrap('doctor', () => doctor(provider))),
+    vscode.commands.registerCommand('sessionkeeper.doctor', wrap('doctor', () => doctor(provider, reports))),
     vscode.commands.registerCommand('sessionkeeper.openVault', wrap('openVault', () => openVault())),
-    vscode.commands.registerCommand('sessionkeeper.showStorage', wrap('showStorage', () => showStorage())),
+    vscode.commands.registerCommand('sessionkeeper.showStorage', wrap('showStorage', () => showStorage(reports))),
     vscode.commands.registerCommand('sessionkeeper.showLog', () => output?.show(true)),
   );
 
@@ -140,6 +143,7 @@ function warnAboutRemote(): void {
   );
 }
 
+/** La exportación sí es un documento nuevo: se hace para guardarla o copiar de ella. */
 async function openMarkdown(content: string): Promise<void> {
   const doc = await vscode.workspace.openTextDocument({ content, language: 'markdown' });
   await vscode.window.showTextDocument(doc, { preview: true });
@@ -365,25 +369,26 @@ async function exportOne(provider: SessionsProvider, node: Node | undefined): Pr
   }
 }
 
-async function doctor(provider: SessionsProvider): Promise<void> {
+async function doctor(provider: SessionsProvider, reports: Reports): Promise<void> {
   const report = await withProgress(l10n.t('SessionKeeper: checking'), async () => {
     await provider.refresh();
     return keeper().doctor(provider.all);
   });
-  await openMarkdown(report.markdown);
+  await reports.show('Doctor', report.markdown);
 }
 
 async function openVault(): Promise<void> {
   await vscode.env.openExternal(vscode.Uri.file(keeper().vaultRoot));
 }
 
-async function showStorage(): Promise<void> {
+async function showStorage(reports: Reports): Promise<void> {
   const env = currentEnv();
   const config = vscode.workspace.getConfiguration('sessionkeeper');
   const homeOverride = config.get<string>('claudeHome')?.trim() || undefined;
   const k = keeper();
 
-  await openMarkdown(
+  await reports.show(
+    'Storage',
     [
       `# ${l10n.t('Storage locations')}`,
       '',

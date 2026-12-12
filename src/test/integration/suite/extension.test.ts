@@ -68,8 +68,14 @@ describe('SessionKeeper (integración)', function () {
 
   it('el diagnóstico abre un informe sin tocar nada', async () => {
     await vscode.commands.executeCommand('sessionkeeper.doctor');
-    const doc = vscode.window.activeTextEditor?.document;
-    assert.ok(doc, 'debería abrirse un documento');
+    const find = () => vscode.workspace.textDocuments.find((d) => d.uri.scheme === 'sessionkeeper');
+    const limit = Date.now() + 15_000;
+    while (!find() && Date.now() < limit) {
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    const doc = find();
+    assert.ok(doc, 'debería abrirse el informe');
+    assert.strictEqual(doc!.isDirty, false, 'al cerrarlo no puede preguntar si se guarda');
     assert.strictEqual(doc!.languageId, 'markdown');
     assert.ok(doc!.getText().includes('SessionKeeper'), 'el informe debería llevar cabecera');
     assert.ok(!/\p{Extended_Pictographic}/u.test(doc!.getText()), 'sin emojis');

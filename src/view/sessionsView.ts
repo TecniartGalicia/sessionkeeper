@@ -149,7 +149,10 @@ export function displayTitle(session: DiscoveredSession): string {
 /** Carpeta del proyecto: la que dice la transcripción, si de verdad es la de este proyecto. */
 function folderOf(views: readonly SessionView[]): string | undefined {
   const known = views.map((v) => v.session).filter((s) => s.cwd);
-  const exact = known.find((s) => s.provider === 'codex' || projectSlug(s.cwd!).slug === s.projectSlug);
+  // Sin distinguir mayúsculas: en Windows la misma carpeta llega unas veces como `C:` y otras `c:`.
+  const exact = known.find(
+    (s) => s.provider === 'codex' || projectSlug(s.cwd!).slug.toLowerCase() === s.projectSlug.toLowerCase(),
+  );
   return exact?.cwd;
 }
 
