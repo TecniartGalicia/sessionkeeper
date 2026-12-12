@@ -73,15 +73,15 @@
     "@types/mocha": "^10.0.10",
     "@types/node": "^20.17.0",
     "@types/vscode": "1.95.0",
-    "@typescript-eslint/eslint-plugin": "^8.30.0",
-    "@typescript-eslint/parser": "^8.30.0",
+    "@typescript-eslint/eslint-plugin": "^8.75.0",
+    "@typescript-eslint/parser": "^8.75.0",
     "@vscode/test-electron": "^3.1.0",
-    "@vscode/vsce": "^3.3.0",
+    "@vscode/vsce": "^4.1.1",
     "esbuild": "^0.28.2",
-    "eslint": "^10.8.1",
+    "eslint": "^10.17.0",
     "glob": "^13.0.6",
     "mocha": "^11.1.0",
-    "ovsx": "^1.1.1",
+    "ovsx": "^1.5.0",
     "typescript": "^5.8.0"
   },
   "contributes": {
@@ -294,7 +294,7 @@
     }
   },
   "allowScripts": {
-    "@vscode/vsce-sign@2.0.9": true,
+    "@vscode/vsce-sign@2.1.1": true,
     "esbuild@0.28.2": true
   },
   "pricing": "Trial"
