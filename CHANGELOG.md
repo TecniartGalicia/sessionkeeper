@@ -28,7 +28,14 @@ the next backup picks up what was missing, as long as it is still on disk.
   was partly intact wrote `.restored` duplicates of files that were already identical.
 - Exporting a Codex session to Markdown gave an empty document.
 - The Doctor counted sessions that only live in the vault as at risk and as cut short.
-- Two copies at once in the same window could trip over each other.
+- Two copies at once in the same window could trip over each other, and several windows opening after
+  a crash could all take over the vault together.
+- **A file rewritten while it was being copied, or edited somewhere in the middle, could end up as a
+  mix of old and new and be shown as backed up.** Everything but very large transcripts is now
+  compared in full, and what was copied is checked again if the file changed meanwhile.
+- A single unreadable file hid the whole list; a damaged copy was never made again; and a new version
+  left empty by a full disk hid the good one before it.
+- An empty lock file, left by a crash, blocked every backup until deleted by hand.
 
 ### Added
 - Sessions are listed by title and grouped by project folder, most recent first.
@@ -42,6 +49,7 @@ the next backup picks up what was missing, as long as it is still on disk.
   also stops when less than 1 GB is free.
 
 ### Changed
+- The Doctor opens as a formatted, read-only page instead of an unsaved document.
 - Everything is in English by default and in Spanish when VS Code is. The Doctor, the export, error
   messages, `RESTORE.md` and `restore.mjs` used to be in Spanish for everyone.
 - Restoring writes to the session folder of the current configuration, not to a path read from the
