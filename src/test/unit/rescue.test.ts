@@ -6,7 +6,7 @@ import { backupSession, rebuildPart } from '../../core/backup';
 import { discoverClaude } from '../../core/discover';
 import { Keeper } from '../../service/keeper';
 import { discoverVault } from '../../core/vaultIndex';
-import { writeAtomic } from '../../core/vault';
+import { partDir, statePath, writeAtomic } from '../../core/vault';
 import { jsonl, line, makeSandbox, writeSession, type Sandbox } from './fixtures';
 
 const SESSION = '99999999-8888-4777-8666-555555555555';
@@ -145,22 +145,12 @@ describe('integridad frente a cambios en el origen', () => {
     writeSession(box, SLUG, SESSION, { messages: 2, subagents: 1 });
     const session = (await discoverClaude(box.env, box.claudeHome)).sessions[0];
 
-    // Se corrompe el estado de una parte para forzar un error al leerlo.
     await backupSession(box.vault, session);
-    const broken = path.join(box.vault, 'claude-code');
-    const states: string[] = [];
-    const walk = (dir: string): void => {
-      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-        const full = path.join(dir, entry.name);
-        if (entry.isDirectory()) {
-          walk(full);
-        } else if (entry.name === 'gen.json') {
-          states.push(full);
-        }
-      }
-    };
-    walk(broken);
-    fs.writeFileSync(states[0], '{roto');
+    // Una carpeta donde va el estado: ni se puede leer ni es un JSON dañado que se pueda rehacer.
+    const state = statePath(partDir(box.vault, session, 'main.jsonl'), 1);
+    fs.rmSync(state);
+    fs.mkdirSync(state);
+    fs.appendFileSync(session.parts[0].path, '{"a":1}\n');
 
     const result = await backupSession(box.vault, session);
     assert.ok(result.parts.some((p) => p.action === 'error'), 'la parte rota se marca como error');

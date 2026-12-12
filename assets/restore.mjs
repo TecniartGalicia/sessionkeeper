@@ -36,6 +36,8 @@ const generationOf = (name) => {
   return Number.isInteger(n) ? n : NaN;
 };
 
+const stateOf = (partDir, gen) => path.join(partDir, 'gen-' + String(gen).padStart(3, '0'), 'gen.json');
+
 let ok = 0;
 let bad = 0;
 
@@ -116,9 +118,18 @@ for (const provider of dirs(vault)) {
           .map((e) => generationOf(e.name))
           .filter((n) => !Number.isNaN(n))
           .sort((a, b) => a - b);
-        const latest = gens[gens.length - 1]; // la última, no la primera que devuelva el sistema
-        for (const gen of all ? gens : gens.slice(-1)) {
-          const genDir = path.join(partDir, 'gen-' + String(gen).padStart(3, '0'));
+        // La más reciente que se pueda leer: si el disco se llenó justo al abrir una versión
+        // nueva, esa carpeta está vacía y la buena es la anterior.
+        const readable = gens.filter((gen) => {
+          try {
+            return JSON.parse(fs.readFileSync(long(stateOf(partDir, gen)), 'utf8')).copiedBytes > 0;
+          } catch {
+            return false;
+          }
+        });
+        const latest = readable[readable.length - 1] ?? gens[gens.length - 1];
+        for (const gen of all ? gens : gens.length ? [latest] : []) {
+          const genDir = path.dirname(stateOf(partDir, gen));
           try {
             recover(genDir, (rel) => {
               const out = path.join(outDir, ...rel.split('/'));

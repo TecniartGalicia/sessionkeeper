@@ -4,7 +4,7 @@ import { isUnchanged, planPart } from './backup';
 import type { Breathe } from './breathe';
 import { isMemory, MAIN_REL, type DiscoveredSession } from './discover';
 import { readMetaCached, readStateCached } from './stateCache';
-import { latestGeneration, partDir, sessionDir, statePath, type SessionMeta } from './vault';
+import { latestGeneration, partDir, sessionDir, statePath, type PartState, type SessionMeta } from './vault';
 
 export type BackupState =
   /** Nunca se ha copiado. */
@@ -59,6 +59,7 @@ export async function sessionStatus(
   vaultRoot: string,
   session: DiscoveredSession,
   breathe?: Breathe,
+  onProblem?: (message: string) => void,
 ): Promise<SessionStatus> {
   const dir = sessionDir(vaultRoot, session);
   const metaFile = path.join(dir, 'meta.json');
@@ -67,8 +68,15 @@ export async function sessionStatus(
   if (hit?.signature === signature) {
     return hit.status;
   }
-  const status = await compute(vaultRoot, session, metaFile, breathe);
-  statusCache.set(dir, { signature, status });
+  const problems: string[] = [];
+  const status = await compute(vaultRoot, session, metaFile, problems, breathe);
+  if (problems.length) {
+    // No se recuerda: un fichero bloqueado ahora puede estar libre dentro de un minuto.
+    statusCache.delete(dir);
+    problems.forEach((p) => onProblem?.(p));
+  } else {
+    statusCache.set(dir, { signature, status });
+  }
   return status;
 }
 
@@ -76,6 +84,7 @@ async function compute(
   vaultRoot: string,
   session: DiscoveredSession,
   metaFile: string,
+  problems: string[],
   breathe?: Breathe,
 ): Promise<SessionStatus> {
   let meta: Readonly<SessionMeta> | undefined;
@@ -95,7 +104,14 @@ async function compute(
     await breathe?.();
     const base = partDir(vaultRoot, session, part.rel);
     const gen = latestGeneration(base);
-    const state = gen > 0 ? readStateCached(statePath(base, gen)) : undefined;
+    let state: Readonly<PartState> | undefined;
+    try {
+      state = gen > 0 ? readStateCached(statePath(base, gen)) : undefined;
+    } catch (err) {
+      // Un solo fichero ilegible no puede dejar sin lista a todas las demás sesiones.
+      problems.push(`${session.sessionId} · ${part.rel}: ${err instanceof Error ? err.message : String(err)}`);
+      anyState = true;
+    }
     if (memory || part.rel === MAIN_REL) {
       generations = Math.max(generations, gen);
     }
@@ -107,9 +123,14 @@ async function compute(
       continue;
     }
     // Aquí ya hay que leer las puntas del fichero: o ha cambiado, o no consta cuándo se comprobó.
-    const plan = planPart(part.path, part.rel, state);
-    if (plan.action === 'append' || plan.action === 'new-generation') {
-      pending += plan.pending;
+    try {
+      const plan = await planPart(part.path, part.rel, state, breathe);
+      if (plan.action === 'append' || plan.action === 'new-generation') {
+        pending += plan.pending;
+      }
+    } catch (err) {
+      problems.push(`${part.path}: ${err instanceof Error ? err.message : String(err)}`);
+      pending += Math.max(1, part.size - (state?.copiedBytes ?? 0));
     }
   }
 

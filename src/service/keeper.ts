@@ -55,6 +55,8 @@ export interface KeeperConfig {
   readonly includeCodex?: boolean;
   /** Tope del almacén en bytes; 0 = sin tope; sin definir = el del manifiesto o el de serie. */
   readonly maxVaultBytes?: number;
+  /** Espacio libre donde está el almacén; se puede sustituir en las pruebas. */
+  readonly freeBytes?: (dir: string) => number | undefined;
 }
 
 export interface SessionView {
@@ -69,7 +71,8 @@ export interface DiscoverRequest {
   readonly codex?: boolean;
 }
 
-export type StopReason = 'cancelled' | 'budget' | 'disk';
+/** `lock`: otra ventana nos ha dado por muertos y se ha quedado el almacén. */
+export type StopReason = 'cancelled' | 'budget' | 'disk' | 'lock';
 
 export interface BackupOutcome {
   readonly sessions: number;
@@ -194,12 +197,13 @@ export class Keeper {
     const all = await mergeWithVault(onDisk, entries, breathe);
     all.sort((a, b) => b.lastModified - a.lastModified);
 
+    const warnings = [...claude.warnings, ...codex.warnings];
     const views: SessionView[] = [];
     for (const session of all) {
       await breathe();
-      views.push({ session, status: await sessionStatus(root, session, breathe) });
+      views.push({ session, status: await sessionStatus(root, session, breathe, (p) => warnings.push(p)) });
     }
-    return { views, warnings: [...claude.warnings, ...codex.warnings] };
+    return { views, warnings };
   }
 
   /** Copia las sesiones indicadas, cediendo el hilo entre bloques para no congelar el editor. */
@@ -217,18 +221,20 @@ export class Keeper {
 
     // Dos ventanas de VS Code copiando al mismo almacén se pisarían el estado.
     const lock = acquireLock(root, os.hostname());
+    let stopped: StopReason | undefined;
     let beatAt = Date.now();
     const beat = (): void => {
       if (Date.now() - beatAt >= HEARTBEAT_MS) {
         beatAt = Date.now();
-        lock.heartbeat();
+        if (!lock.heartbeat()) {
+          stopped = 'lock';
+        }
       }
     };
 
     let bytes = 0;
     let waiting = 0;
     let done = 0;
-    let stopped: StopReason | undefined;
     const errors: string[] = [];
     const rotated: string[] = [];
     const secrets = new Map<string, SecretHit>();
@@ -250,7 +256,7 @@ export class Keeper {
           stopped = 'budget';
         } else if (uncheckedBytes >= FREE_CHECK_BYTES) {
           uncheckedBytes = 0;
-          const free = freeBytes(root);
+          const free = (this.config.freeBytes ?? freeBytes)(root);
           if (free !== undefined && free < MIN_FREE_BYTES) {
             stopped = 'disk';
           }

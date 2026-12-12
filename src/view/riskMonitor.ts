@@ -27,10 +27,11 @@ export class RiskMonitor implements vscode.Disposable {
     provider: SessionsProvider,
     /** Con la vigilancia en marcha el aviso sobra: ya las está copiando. */
     private readonly isWatching: () => boolean,
+    log: (message: string) => void,
   ) {
     const check = (): void => {
       if (enabled() && !isWatching()) {
-        provider.refresh().catch(() => undefined);
+        provider.refresh().catch((err) => log(`ERROR risk check: ${err instanceof Error ? err.message : String(err)}`));
       }
     };
     const delay = vscode.workspace.getConfiguration('sessionkeeper').get<number>('internal.riskDelayMs');

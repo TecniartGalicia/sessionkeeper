@@ -46,7 +46,7 @@ export const SECRET_PATTERNS: readonly SecretPattern[] = [
   { id: 'stripe-key', label: msg('Stripe key'), re: /\b[rs]k_live_[A-Za-z0-9]{20,}\b/ },
   { id: 'npm-token', label: msg('npm token'), re: /\bnpm_[A-Za-z0-9]{36}\b/ },
   { id: 'private-key', label: msg('private key'), re: /-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----/ },
-  { id: 'jwt', label: msg('JWT'), re: /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/ },
+  { id: 'jwt', label: msg('JWT'), re: /\beyJ[A-Za-z0-9_-]{10,512}\.[A-Za-z0-9_-]{10,8192}\.[A-Za-z0-9_-]{10,1024}\b/ },
   {
     id: 'bearer',
     label: msg('Authorization header'),

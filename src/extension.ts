@@ -11,7 +11,7 @@ import {
   codexSessionsDir,
 } from './core/paths';
 import type { RestorePlan } from './core/restore';
-import { formatBytes } from './core/status';
+import { formatBytes, needsBackup } from './core/status';
 import { Keeper, type SessionView } from './service/keeper';
 import { displayTitle, formatDate, projectsOf, SessionsProvider, type Node } from './view/sessionsView';
 import { secretsNotice, warnIfStopped } from './view/outcome';
@@ -29,6 +29,8 @@ function log(message: string): void {
 let proFeatures: ProFeatures | undefined;
 
 const GB = 1024 * 1024 * 1024;
+/** Cuántos ficheros se nombran en el diálogo de restaurar. */
+const MAX_NAMES = 12;
 
 function keeper(): Keeper {
   const config = vscode.workspace.getConfiguration('sessionkeeper');
@@ -110,18 +112,32 @@ export function activate(context: vscode.ExtensionContext): void {
   context.subscriptions.push(
     proFeatures,
     ...proFeatures.register(),
-    new RiskMonitor(context.globalState, keeper, provider, () => proFeatures?.watching ?? false),
+    new RiskMonitor(context.globalState, keeper, provider, () => proFeatures?.watching ?? false, log),
   );
 
-  void isPro(context).then((pro) => {
-    const wantsCodex = vscode.workspace.getConfiguration('sessionkeeper').get<boolean>('includeCodex', false);
-    if (wantsCodex && !pro) {
-      void ProFeatures.upsell(l10n.t('Backing up Codex sessions'));
+  // Estos dos avisos esperan a que se abra la vista: la extensión arranca ahora en todas las
+  // ventanas, y repetirlos en cada una sería publicidad.
+  let greeted = false;
+  const greet = (): void => {
+    if (!tree.visible || greeted) {
+      return;
     }
-  });
-
-  warnAboutRemote();
+    greeted = true;
+    warnAboutRemote();
+    void isPro(context).then((pro) => {
+      const wantsCodex = vscode.workspace.getConfiguration('sessionkeeper').get<boolean>('includeCodex', false);
+      if (wantsCodex && !pro) {
+        void offerCodex();
+      }
+    });
+  };
+  context.subscriptions.push(tree.onDidChangeVisibility(greet));
+  greet();
   log('activated');
+}
+
+function offerCodex(): Promise<void> {
+  return ProFeatures.upsell(l10n.t('Backing up Codex sessions'));
 }
 
 /**
@@ -157,6 +173,10 @@ async function backupAll(provider: SessionsProvider): Promise<void> {
   await vscode.window.withProgress({ location: { viewId: 'sessionkeeper.sessions' } }, () => provider.refresh());
   const pending = provider.sessionsNeedingBackup();
   if (!pending.length) {
+    if (provider.all.some((v) => needsBackup(v.status))) {
+      await offerCodex(); // lo único que falta es de Codex, y sin licencia no se copia
+      return;
+    }
     void vscode.window.showInformationMessage(l10n.t('Everything is already backed up.'));
     return;
   }
@@ -215,6 +235,10 @@ async function backup(provider: SessionsProvider, sessions: SessionView['session
 
 async function backupOne(provider: SessionsProvider, node: Node | undefined): Promise<void> {
   if (node?.kind === 'session') {
+    if (node.view.session.provider === 'codex' && !keeper().includesCodex) {
+      await offerCodex();
+      return;
+    }
     await backup(provider, [node.view.session]);
     return;
   }
@@ -325,6 +349,11 @@ async function confirmRestore(
       : []),
     l10n.t('Folder: {0}', path.dirname(main.target)),
   ];
+  if (isMemory(session)) {
+    // Una nota que falta puede haberse borrado a propósito: que se vea cuáles van a volver.
+    const names = toWrite.map((p) => (p.exists ? p.rel : l10n.t('{0} (no longer on disk)', p.rel)));
+    detail.push('', ...names.slice(0, MAX_NAMES), ...(names.length > MAX_NAMES ? ['…'] : []));
+  }
   const restoreLabel = l10n.t('Restore');
   const overwriteLabel = l10n.t('Overwrite the original');
   const sidecarLabel = l10n.t('Write next to it (.restored)');

@@ -1,7 +1,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { t } from './i18n';
-import { readJson, writeAtomic } from './vault';
+import { CorruptJsonError, readJson, writeAtomic } from './vault';
 
 /**
  * Lock del almacén entre ventanas de VS Code.
@@ -21,7 +21,8 @@ interface LockData {
 }
 
 export interface VaultLock {
-  heartbeat(): void;
+  /** Renueva el latido. Falso si otra ventana nos ha relevado: hay que dejar de escribir. */
+  heartbeat(): boolean;
   release(): void;
 }
 
@@ -32,6 +33,11 @@ export class LockedError extends Error {
   }
 }
 
+/** Un `.lock` ilegible tan reciente puede ser el de alguien que lo está escribiendo ahora. */
+const UNREADABLE_GRACE_MS = 60_000;
+/** Un relevo dura milisegundos: más viejo que esto es que quien lo hacía murió a la mitad. */
+const TAKEOVER_STALE_MS = 30_000;
+
 function alive(pid: number): boolean {
   try {
     process.kill(pid, 0);
@@ -41,6 +47,59 @@ function alive(pid: number): boolean {
   }
 }
 
+/** En Windows, crear un fichero que otro está borrando en ese instante da estos en vez de EEXIST. */
+const BUSY = new Set(['EEXIST', 'EPERM', 'EACCES', 'EBUSY']);
+
+/** Creación exclusiva. Falso si ya existe. */
+function createExclusive(file: string, body: string): boolean {
+  let fd: number;
+  try {
+    fd = fs.openSync(file, 'wx');
+  } catch (err) {
+    if (BUSY.has((err as NodeJS.ErrnoException).code ?? '') && fs.existsSync(file)) {
+      return false;
+    }
+    throw err;
+  }
+  try {
+    fs.writeFileSync(fd, body);
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+  return true;
+}
+
+/** Antigüedad de un fichero; infinita si no existe. */
+function ageOf(file: string): number {
+  try {
+    return Date.now() - fs.statSync(file).mtimeMs;
+  } catch {
+    return Infinity;
+  }
+}
+
+const UNKNOWN: LockData = { pid: 0, host: '?', takenAt: '', heartbeatMs: 0 };
+
+/** Quién tiene el lock de verdad, o nadie si está libre, abandonado o ilegible desde hace rato. */
+function currentOwner(file: string, now: number): LockData | undefined {
+  let current: LockData | undefined;
+  try {
+    current = readJson<LockData>(file);
+  } catch (err) {
+    if (err instanceof CorruptJsonError) {
+      return ageOf(file) < UNREADABLE_GRACE_MS ? UNKNOWN : undefined;
+    }
+    throw err;
+  }
+  // El nuestro no cuenta: dentro de la ventana ya hay turno, así que es un resto con un pid
+  // que el sistema ha vuelto a repartir.
+  if (!current || current.pid === process.pid) {
+    return undefined;
+  }
+  return now - current.heartbeatMs < STALE_MS && alive(current.pid) ? current : undefined;
+}
+
 export function acquireLock(vaultRoot: string, host: string, now = Date.now()): VaultLock {
   const file = path.join(vaultRoot, '.lock');
   const data: LockData = { pid: process.pid, host, takenAt: new Date(now).toISOString(), heartbeatMs: now };
@@ -48,51 +107,69 @@ export function acquireLock(vaultRoot: string, host: string, now = Date.now()): 
 
   // Creación exclusiva: leer y luego escribir dejaba una ventana en la que dos procesos que
   // arrancan a la vez se llevaban los dos el lock.
-  try {
-    const fd = fs.openSync(file, 'wx');
-    try {
-      fs.writeFileSync(fd, body);
-      fs.fsyncSync(fd);
-    } finally {
-      fs.closeSync(fd);
-    }
+  if (createExclusive(file, body)) {
     return makeLock(file, data);
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== 'EEXIST') {
-      throw err;
-    }
+  }
+  const owner = currentOwner(file, now);
+  if (owner) {
+    throw new LockedError(owner);
   }
 
-  // Ya había uno: solo se releva si su dueño está muerto o su latido lleva parado demasiado.
-  const current = readJson<LockData>(file);
-  if (current && current.pid !== process.pid) {
-    const fresh = now - current.heartbeatMs < STALE_MS;
-    if (fresh && alive(current.pid)) {
-      throw new LockedError(current);
-    }
+  // Está abandonado. Al volver a abrir VS Code tras una caída arrancan varias ventanas a la vez
+  // y todas lo ven así: el relevo lo hace solo quien consiga crear este otro fichero, y mira de
+  // nuevo el lock con él en la mano, por si otra acaba de relevarlo.
+  const takeover = `${file}.takeover`;
+  const age = ageOf(takeover);
+  if (age !== Infinity && age > TAKEOVER_STALE_MS) {
+    fs.rmSync(takeover, { force: true });
   }
-  writeAtomic(file, body);
+  if (!createExclusive(takeover, body)) {
+    throw new LockedError(UNKNOWN);
+  }
+  try {
+    const again = currentOwner(file, Date.now());
+    if (again) {
+      throw new LockedError(again);
+    }
+    fs.rmSync(file, { force: true });
+    if (!createExclusive(file, body)) {
+      throw new LockedError(UNKNOWN);
+    }
+  } finally {
+    fs.rmSync(takeover, { force: true });
+  }
   return makeLock(file, data);
 }
 
 function makeLock(file: string, data: LockData): VaultLock {
-
-  return {
-    heartbeat(): void {
+  const isOurs = (): boolean => {
+    try {
       const owner = readJson<LockData>(file);
-      if (owner?.pid !== process.pid) {
-        return; // alguien nos relevó: no se pisa su lock
+      return owner?.pid === data.pid && owner.takenAt === data.takenAt;
+    } catch {
+      return true; // no se ha podido leer un instante: no es prueba de que nos hayan relevado
+    }
+  };
+  return {
+    heartbeat(): boolean {
+      if (!isOurs()) {
+        return false;
       }
-      writeAtomic(file, JSON.stringify({ ...data, heartbeatMs: Date.now() }, null, 2));
+      try {
+        writeAtomic(file, JSON.stringify({ ...data, heartbeatMs: Date.now() }, null, 2));
+      } catch {
+        /* el siguiente latido lo volverá a intentar: queda mucho para que caduque */
+      }
+      return true;
     },
     release(): void {
-      const owner = readJson<LockData>(file);
-      if (owner?.pid === process.pid) {
-        try {
-          fs.rmSync(file);
-        } catch {
-          /* si ya no está, mejor */
-        }
+      if (!isOurs()) {
+        return;
+      }
+      try {
+        fs.rmSync(file, { force: true });
+      } catch {
+        /* si ya no está, mejor */
       }
     },
   };

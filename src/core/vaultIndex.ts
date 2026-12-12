@@ -2,8 +2,8 @@ import * as fs from 'fs';
 import * as path from 'path';
 import type { Breathe } from './breathe';
 import { kindOf, isMemory, sessionKey, type DiscoveredSession, type Provider, type SessionPart } from './discover';
-import { readMetaCached, readStateCached } from './stateCache';
-import { latestGeneration, partDirName, sessionDir, statePath, type SessionMeta } from './vault';
+import { latestReadable, readMetaCached } from './stateCache';
+import { partDirIn, sessionDir, type SessionMeta } from './vault';
 
 /**
  * Enumera lo que hay **en el almacén**, no en el disco del usuario.
@@ -65,18 +65,8 @@ function readMeta(dir: string): Readonly<SessionMeta> | undefined {
 }
 
 /** Una parte tal y como quedó en el almacén, mirando si su original sigue en su sitio. */
-function partFromVault(entry: VaultEntry, dirName: string): SessionPart | undefined {
-  const base = path.join(entry.dir, 'parts', dirName);
-  const generation = latestGeneration(base);
-  if (!generation) {
-    return undefined;
-  }
-  let state;
-  try {
-    state = readStateCached(statePath(base, generation));
-  } catch {
-    return undefined;
-  }
+function partFromVault(entry: VaultEntry, base: string): SessionPart | undefined {
+  const state = latestReadable(base);
   if (!state) {
     return undefined;
   }
@@ -101,7 +91,7 @@ export async function sessionFromVault(entry: VaultEntry, breathe?: Breathe): Pr
   const parts: SessionPart[] = [];
   for (const dirName of subdirs(path.join(entry.dir, 'parts'))) {
     await breathe?.();
-    const part = partFromVault(entry, dirName);
+    const part = partFromVault(entry, path.join(entry.dir, 'parts', dirName));
     if (part) {
       parts.push(part);
     }
@@ -164,8 +154,8 @@ export async function mergeWithVault(
         continue;
       }
       await breathe?.();
-      const part = partFromVault(entry, partDirName(known.rel));
-      if (part?.gone) {
+      const part = partFromVault(entry, partDirIn(entry.dir, known.rel));
+      if (part?.gone && part.rel === known.rel) {
         gone.push(part);
       }
     }

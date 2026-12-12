@@ -19,6 +19,9 @@ export type PartKind = 'main' | 'subagent' | 'tool-result' | 'memory' | 'other';
 export const MEMORY_ID = 'memory';
 export const MAIN_REL = 'main.jsonl';
 
+/** Temporales de una restauración cortada a medias (ver `restore.ts`): no son de la sesión. */
+const RESTORE_LEFTOVER = /\.sk-restore-\d+$/;
+
 /** Tope de niveles al recorrer la carpeta de una sesión: defensa, no un caso conocido. */
 const MAX_DEPTH = 12;
 
@@ -130,7 +133,7 @@ async function filesUnder(
         await walk(full, childRel, depth + 1);
         continue;
       }
-      if (!entry.isFile()) {
+      if (!entry.isFile() || RESTORE_LEFTOVER.test(entry.name)) {
         continue;
       }
       const st = statSafe(full);

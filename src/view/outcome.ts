@@ -17,6 +17,10 @@ export async function warnIfStopped(outcome: BackupOutcome): Promise<void> {
     void vscode.window.showWarningMessage(
       l10n.t('There is less than 1 GB free where the vault lives: nothing was deleted, but some sessions were not copied. Free some space or move the vault.'),
     );
+  } else if (outcome.stopped === 'lock') {
+    void vscode.window.showWarningMessage(
+      l10n.t('Another window took over the vault, so this backup stopped. What was copied is kept: back up again to finish.'),
+    );
   }
 }
 

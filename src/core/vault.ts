@@ -124,6 +124,9 @@ export function writeAtomic(file: string, data: Buffer | string): void {
   }
 }
 
+/** El fichero está y se puede leer, pero no contiene JSON: no va a arreglarse solo. */
+export class CorruptJsonError extends Error {}
+
 /**
  * Lee un JSON del almacén. Solo "no existe" devuelve `undefined`: un fichero **ilegible**
  * (bloqueado, a medio sincronizar, corrupto) tiene que propagarse, porque tratarlo como
@@ -142,7 +145,7 @@ export function readJson<T>(file: string): T | undefined {
   try {
     return JSON.parse(raw) as T;
   } catch (err) {
-    throw new Error(t('{0} is not readable JSON: {1}', file, err instanceof Error ? err.message : String(err)));
+    throw new CorruptJsonError(t('{0} is not readable JSON: {1}', file, err instanceof Error ? err.message : String(err)));
   }
 }
 
@@ -238,15 +241,43 @@ export function sessionDir(vaultRoot: string, session: DiscoveredSession): strin
  * completa tiene que caber aunque `LongPathsEnabled` esté desactivado (hallazgo T-11).
  */
 export function partDirName(rel: string): string {
-  const flat = rel.replace(/[\\/]/g, '__');
-  if (flat.length <= 48) {
-    return flat;
+  const flat = flatName(rel);
+  return flat.length <= 48 && !isAmbiguous(rel, flat) ? flat : `${flat.slice(0, 40)}-${sha256(rel).slice(0, 8)}`;
+}
+
+function flatName(rel: string): string {
+  return rel.replace(/[\\/]/g, '__');
+}
+
+/** `a/b.md` y `a__b.md` son ficheros distintos con el mismo nombre aplanado. */
+function isAmbiguous(rel: string, flat: string): boolean {
+  return rel.includes('__') || flat.includes('___');
+}
+
+/**
+ * Carpeta de una parte dentro de la de su sesión. Las versiones anteriores no distinguían los
+ * nombres ambiguos: si la copia que hay con el nombre antiguo es de esta parte, se sigue ahí.
+ */
+export function partDirIn(dir: string, rel: string): string {
+  const parts = path.join(dir, 'parts');
+  const current = path.join(parts, partDirName(rel));
+  const flat = flatName(rel);
+  if (flat.length <= 48 && isAmbiguous(rel, flat) && !fs.existsSync(current)) {
+    const old = path.join(parts, flat);
+    try {
+      const generation = latestGeneration(old);
+      if (generation && readJson<PartState>(statePath(old, generation))?.rel === rel) {
+        return old;
+      }
+    } catch {
+      /* ilegible: se empieza en la carpeta nueva y la antigua se queda como está */
+    }
   }
-  return `${flat.slice(0, 40)}-${sha256(rel).slice(0, 8)}`;
+  return current;
 }
 
 export function partDir(vaultRoot: string, session: DiscoveredSession, rel: string): string {
-  return path.join(sessionDir(vaultRoot, session), 'parts', partDirName(rel));
+  return partDirIn(sessionDir(vaultRoot, session), rel);
 }
 
 export function generationDir(base: string, generation: number): string {

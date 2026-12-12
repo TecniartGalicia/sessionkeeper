@@ -84,7 +84,6 @@
   "the middle changed": "ha cambiado por el medio",
   "no complete line yet": "todavía no hay ninguna línea completa",
   "There is no copy of {0}.": "No hay copia de {0}.",
-  "The copy of {0} has no readable state (version {1}).": "La copia de {0} no tiene un estado legible (versión {1}).",
   "Chunk {0} of {1} is out of place ({2} instead of {3}).": "El trozo {0} de {1} está fuera de sitio ({2} en vez de {3}).",
   "The copy of {0} is incomplete ({1} of {2} bytes).": "La copia de {0} está incompleta ({1} de {2} bytes).",
   "Chunk {0} of {1} is corrupt.": "El trozo {0} de {1} está dañado.",
@@ -176,5 +175,10 @@
   "sessions: {0} · to back up: {1}": "sesiones: {0} · por copiar: {1}",
   "Files no longer on disk, only in the vault: {0}": "Ficheros que ya no están en el disco, solo en el almacén: {0}",
   "Sessions backed up: {0} ({1})": "Sesiones copiadas: {0} ({1})",
-  "rewritten on disk, with a new version: {0}": "reescritas en el disco, con versión nueva: {0}"
+  "rewritten on disk, with a new version: {0}": "reescritas en el disco, con versión nueva: {0}",
+  "the previous copy is damaged": "la copia anterior está dañada",
+  "it was being rewritten while it was copied": "se estaba reescribiendo mientras se copiaba",
+  "The copy of {0} has no readable version.": "La copia de {0} no tiene ninguna versión legible.",
+  "{0} (no longer on disk)": "{0} (ya no está en el disco)",
+  "Another window took over the vault, so this backup stopped. What was copied is kept: back up again to finish.": "Otra ventana se ha quedado con el almacén y esta copia se ha parado. Lo ya copiado se conserva: vuelve a copiar para terminar."
 }

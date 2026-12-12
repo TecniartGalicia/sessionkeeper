@@ -1,5 +1,5 @@
 import * as fs from 'fs';
-import { readJson, type PartState, type SessionMeta } from './vault';
+import { generationsOf, readJson, statePath, type PartState, type SessionMeta } from './vault';
 
 /**
  * Lectura de los JSON del almacén con caché por `mtime` y tamaño. Con miles de partes, releer y
@@ -38,4 +38,22 @@ function cachedReader<T>(): CachedReader<T> {
 }
 
 export const readStateCached = cachedReader<PartState>();
+
+/**
+ * La versión más reciente que se puede restaurar. No siempre es la última carpeta: si el disco
+ * se llenó justo al abrir una versión nueva, esa está vacía y la buena es la anterior.
+ */
+export function latestReadable(base: string): Readonly<PartState> | undefined {
+  for (const generation of generationsOf(base).reverse()) {
+    try {
+      const state = readStateCached(statePath(base, generation));
+      if (state && state.copiedBytes > 0) {
+        return state;
+      }
+    } catch {
+      /* ilegible: se prueba con la anterior */
+    }
+  }
+  return undefined;
+}
 export const readMetaCached = cachedReader<SessionMeta>();

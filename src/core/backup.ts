@@ -6,9 +6,10 @@ import type { Breathe } from './breathe';
 import { isMemory, MAIN_REL, type DiscoveredSession, type SessionPart } from './discover';
 import { probeBuffer, probeFile, readRange, safeCutOffset, sha256 } from './hash';
 import { t } from './i18n';
-import { readStateCached } from './stateCache';
+import { latestReadable, readStateCached } from './stateCache';
 import {
   chunkPath,
+  CorruptJsonError,
   generationsOf,
   GZIP_LEVEL,
   latestGeneration,
@@ -71,14 +72,35 @@ export function isUnchanged(source: { size: number; mtimeMs: number }, state: Re
     : source.mtimeMs <= Date.parse(state.updatedAt);
 }
 
+/** Hasta este tamaño se comprueba entero lo ya copiado; por encima, con sondas. */
+const FULL_CHECK_BYTES = 8 * 1024 * 1024;
+
+/** ¿Sigue el original teniendo, byte a byte, lo que guardan estos trozos? */
+async function stillMatches(file: string, chunks: readonly ChunkRecord[], breathe?: Breathe): Promise<boolean> {
+  for (const chunk of chunks) {
+    if (sha256(readRange(file, chunk.from, chunk.to - chunk.from)) !== chunk.sha256) {
+      return false;
+    }
+    await breathe?.();
+  }
+  return true;
+}
+
 /**
  * Decide qué hacer con una parte, sin tocar nada.
  *
- * Se comparan las DOS puntas del tramo ya copiado: solo la cola dejaría pasar una
- * reescritura que la conservase, y la restauración produciría un fichero que cuadra con
- * su hash acumulado sin ser el original (hallazgo T-10).
+ * Una transcripción enorme solo crece, y releerla entera en cada cambio no es viable: se
+ * comparan las DOS puntas del tramo ya copiado y sondas repartidas por el medio (hallazgo
+ * T-10). Todo lo demás —notas, JSON que se editan, transcripciones de tamaño normal— se
+ * compara entero: con sondas, un cambio en mitad de una nota de 200 KB daba por buena una copia
+ * que mezclaba el texto viejo con el nuevo.
  */
-export function planPart(sourcePath: string, rel: string, state: Readonly<PartState> | undefined): PartPlan {
+export async function planPart(
+  sourcePath: string,
+  rel: string,
+  state: Readonly<PartState> | undefined,
+  breathe?: Breathe,
+): Promise<PartPlan> {
   let size: number;
   try {
     size = fs.statSync(sourcePath).size;
@@ -92,19 +114,25 @@ export function planPart(sourcePath: string, rel: string, state: Readonly<PartSt
       : { action: 'append', rel, pending: size };
   }
 
+  const rewritten = (reason: string): PartPlan => ({ action: 'new-generation', rel, pending: size, reason });
   if (size < state.copiedBytes) {
-    return { action: 'new-generation', rel, pending: size, reason: t('the file got shorter') };
+    return rewritten(t('the file got shorter'));
   }
 
   const probes = probeFile(sourcePath, state.copiedBytes);
   if (probes.head !== state.headHash) {
-    return { action: 'new-generation', rel, pending: size, reason: t('the beginning changed') };
+    return rewritten(t('the beginning changed'));
   }
   if (probes.tail !== state.tailHash) {
-    return { action: 'new-generation', rel, pending: size, reason: t('the end changed') };
+    return rewritten(t('the end changed'));
   }
   if (probes.mid !== (state.midHash ?? '')) {
-    return { action: 'new-generation', rel, pending: size, reason: t('the middle changed') };
+    return rewritten(t('the middle changed'));
+  }
+  // Que haya cambiado la fecha y no el tamaño tampoco es crecer: también se mira entero.
+  const growsOnly = rel.endsWith('.jsonl') && size > state.copiedBytes && state.copiedBytes > FULL_CHECK_BYTES;
+  if (!growsOnly && !(await stillMatches(sourcePath, state.chunks, breathe))) {
+    return rewritten(t('the middle changed'));
   }
   if (size === state.copiedBytes) {
     return { action: 'skip', rel, pending: 0 };
@@ -128,6 +156,9 @@ function saveState(base: string, state: PartState): void {
   readStateCached.remember(file, state);
 }
 
+/** Cuántas veces se empieza de nuevo si el original se reescribe mientras se copia. */
+const MAX_ATTEMPTS = 3;
+
 /** Ejecuta un ciclo sobre una parte. Solo escribe dentro del almacén. */
 export async function backupPart(
   vaultRoot: string,
@@ -135,9 +166,38 @@ export async function backupPart(
   part: SessionPart,
   hooks: BackupHooks = {},
 ): Promise<PartResult> {
-  const base = partDir(vaultRoot, session, part.rel);
-  let generation = latestGeneration(base);
-  let state = generation ? readStateCached(statePath(base, generation)) : undefined;
+  for (let attempt = 1; ; attempt++) {
+    const result = await copyPart(partDir(vaultRoot, session, part.rel), part, hooks);
+    if (!result.torn || attempt === MAX_ATTEMPTS || hooks.stop?.()) {
+      return result;
+    }
+  }
+}
+
+/** Estado de la última versión, o ninguno si hay que empezar otra porque ese está dañado. */
+function openState(base: string): { generation: number; state?: Readonly<PartState>; damaged?: boolean } {
+  const generation = latestGeneration(base);
+  if (!generation) {
+    return { generation: 0 };
+  }
+  try {
+    return { generation, state: readStateCached(statePath(base, generation)) };
+  } catch (err) {
+    if (err instanceof CorruptJsonError) {
+      // Los trozos de esa versión no se tocan; lo que no puede ser es no volver a copiar nunca.
+      return { generation, damaged: true };
+    }
+    throw err;
+  }
+}
+
+async function copyPart(
+  base: string,
+  part: SessionPart,
+  hooks: BackupHooks,
+): Promise<PartResult & { readonly torn?: boolean }> {
+  const opened = openState(base);
+  let { generation, state } = opened;
   const nothing = { rel: part.rel, bytesCopied: 0, storedBytes: 0 };
 
   // La fecha se toma ANTES de leer: si alguien escribe mientras se copia, la próxima
@@ -152,7 +212,9 @@ export async function backupPart(
     return { ...nothing, action: 'skip', generation };
   }
 
-  const plan = planPart(part.path, part.rel, state);
+  const plan = opened.damaged
+    ? { action: 'new-generation' as const, rel: part.rel, pending: source.size, reason: t('the previous copy is damaged') }
+    : await planPart(part.path, part.rel, state, hooks.breathe);
   if (plan.action === 'missing') {
     return { ...nothing, action: 'missing', generation, reason: plan.reason };
   }
@@ -174,11 +236,23 @@ export async function backupPart(
     generation = 1;
   }
 
+  const before: PartState = state ?? {
+    formatVersion: VAULT_FORMAT,
+    rel: part.rel,
+    generation,
+    copiedBytes: 0,
+    headHash: '',
+    tailHash: '',
+    midHash: '',
+    chunks: [],
+    updatedAt: new Date().toISOString(),
+    closed: false,
+  };
   const size = source.size;
   const isJsonl = part.rel.endsWith('.jsonl');
   const settled = Date.now() - source.mtimeMs > STALE_TAIL_MS;
-  let from = state?.copiedBytes ?? 0;
-  let chunks: ChunkRecord[] = [...(state?.chunks ?? [])];
+  let from = before.copiedBytes;
+  let chunks: ChunkRecord[] = [...before.chunks];
   let copied = 0;
   let stored = 0;
 
@@ -189,7 +263,7 @@ export async function backupPart(
     let want = Math.min(CHUNK_BYTES, size - from);
     let block = readRange(part.path, from, want);
     if (block.length === 0) {
-      break; // el fichero ha encogido mientras se copiaba: el próximo ciclo lo verá
+      break; // el fichero ha encogido mientras se copiaba: se ve al comprobarlo, abajo
     }
     let usable = isJsonl ? safeCutOffset(block) : block.length;
 
@@ -240,6 +314,21 @@ export async function backupPart(
     await hooks.breathe?.();
   }
 
+  // Los bloques se leen en momentos distintos. Si el fichero se ha tocado mientras tanto puede
+  // ser que haya crecido, que es lo normal, o que se haya reescrito: entonces lo copiado es
+  // mitad de uno y mitad de otro, y no vale. Se vuelve a donde se estaba.
+  if (copied > 0 && touchedSince(part.path, source) && !(await stillMatches(part.path, chunks, hooks.breathe))) {
+    saveState(base, before);
+    return {
+      ...nothing,
+      storedBytes: stored,
+      action: 'wait',
+      generation,
+      torn: true,
+      reason: t('it was being rewritten while it was copied'),
+    };
+  }
+
   if (copied === 0) {
     return { ...nothing, action: 'wait', generation, reason: t('no complete line yet') };
   }
@@ -247,6 +336,15 @@ export async function backupPart(
   // El motivo viaja con el resultado: es lo que el informe le enseña al usuario cuando
   // una sesión rota de generación ("la cabecera ha cambiado", "el fichero ha encogido").
   return { rel: part.rel, action: plan.action, bytesCopied: copied, storedBytes: stored, generation, reason: plan.reason };
+}
+
+function touchedSince(file: string, before: fs.Stats): boolean {
+  try {
+    const now = fs.statSync(file);
+    return now.mtimeMs !== before.mtimeMs || now.size !== before.size;
+  } catch {
+    return false; // se ha borrado: lo copiado es lo último que hubo
+  }
 }
 
 export interface SessionResult {
@@ -281,6 +379,28 @@ export async function backupSession(
     previous = undefined; // meta ilegible: se reescribe, los trozos no dependen de ella
   }
 
+  const now = new Date().toISOString();
+  const paths = mergeParts(previous?.parts, session.parts.map((p) => ({ rel: p.rel, path: p.path })));
+  const base = {
+    formatVersion: VAULT_FORMAT,
+    provider: session.provider,
+    projectSlug: session.projectSlug,
+    sessionId: session.sessionId,
+    firstSeenAt: previous?.firstSeenAt ?? now,
+    sourceRoot: path.dirname(session.parts[0].path),
+    // Las rutas originales viajan con la copia: sin ellas, una sesión ya borrada no sabría
+    // dónde volver.
+    parts: paths,
+    title: session.title ?? previous?.title,
+    cwd: session.cwd ?? previous?.cwd,
+  };
+  if (paths.length !== (previous?.parts?.length ?? 0) && !hooks.stop?.()) {
+    // La ficha va también por delante: si la copia se corta a medias y el original desaparece,
+    // los trozos que haya solo se encuentran a través de ella.
+    const early: SessionMeta = { ...base, lastBackupAt: previous?.lastBackupAt ?? now, orphan: previous?.orphan ?? false };
+    writeAtomic(metaFile, JSON.stringify(early, null, 2));
+  }
+
   const parts: PartResult[] = [];
   for (const part of session.parts) {
     if (hooks.stop?.()) {
@@ -304,24 +424,13 @@ export async function backupSession(
   }
 
   if (parts.length) {
-    const now = new Date().toISOString();
     const gone = (rel: string): boolean => parts.some((p) => p.rel === rel && p.action === 'missing');
     const seen = parts.some((p) => p.action !== 'missing');
     const meta: SessionMeta = {
-      formatVersion: VAULT_FORMAT,
-      provider: session.provider,
-      projectSlug: session.projectSlug,
-      sessionId: session.sessionId,
-      firstSeenAt: previous?.firstSeenAt ?? now,
+      ...base,
       // Pulsar «copiar» sobre algo cuyo original ya no existe no es una copia nueva.
-      lastBackupAt: seen || !previous ? now : previous.lastBackupAt,
+      lastBackupAt: seen || !previous ? new Date().toISOString() : previous.lastBackupAt,
       orphan: isMemory(session) ? !seen : gone(MAIN_REL),
-      sourceRoot: path.dirname(session.parts[0].path),
-      // Las rutas originales viajan con la copia: sin ellas, una sesión ya borrada no sabría
-      // dónde volver.
-      parts: mergeParts(previous?.parts, session.parts.map((p) => ({ rel: p.rel, path: p.path }))),
-      title: session.title ?? previous?.title,
-      cwd: session.cwd ?? previous?.cwd,
     };
     writeAtomic(metaFile, JSON.stringify(meta, null, 2));
   }
@@ -342,13 +451,12 @@ export function generationState(
   generation?: number,
 ): { base: string; state: Readonly<PartState>; chunks: ChunkRecord[] } {
   const base = partDir(vaultRoot, session, rel);
-  const gen = generation ?? latestGeneration(base);
-  if (gen === 0) {
+  if (latestGeneration(base) === 0) {
     throw new Error(t('There is no copy of {0}.', rel));
   }
-  const state = readStateCached(statePath(base, gen));
+  const state = generation ? readStateCached(statePath(base, generation)) : latestReadable(base);
   if (!state) {
-    throw new Error(t('The copy of {0} has no readable state (version {1}).', rel, gen));
+    throw new Error(t('The copy of {0} has no readable version.', rel));
   }
   const chunks = [...state.chunks].sort((a, b) => a.from - b.from);
   let offset = 0;

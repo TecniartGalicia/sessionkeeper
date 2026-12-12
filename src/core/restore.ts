@@ -6,7 +6,8 @@ import { isMemory, MAIN_REL, type DiscoveredSession } from './discover';
 import { readRange, sha256 } from './hash';
 import { t } from './i18n';
 import { canonicalPartPath, claudeLiveSessionsDir, type Env } from './paths';
-import { DIR_MODE, FILE_MODE, latestGeneration, partDir, writeAtomic } from './vault';
+import { latestReadable } from './stateCache';
+import { DIR_MODE, FILE_MODE, partDir, writeAtomic } from './vault';
 
 export interface LiveCheck {
   readonly live: boolean;
@@ -141,7 +142,7 @@ export async function planRestore(
   const plans: RestorePlan[] = [];
   for (const part of session.parts) {
     await options.breathe?.();
-    if (latestGeneration(partDir(vaultRoot, session, part.rel)) === 0) {
+    if (!latestReadable(partDir(vaultRoot, session, part.rel))) {
       // Aún no se ha copiado (o está vacía): no hay nada que devolver, y no es motivo para
       // dejar sin restaurar todo lo demás.
       continue;
