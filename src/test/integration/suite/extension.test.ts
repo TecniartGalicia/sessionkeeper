@@ -22,11 +22,18 @@ function walk(dir: string, out: string[] = []): string[] {
 describe('SessionKeeper (integración)', function () {
   this.timeout(30000);
 
-  it('se activa y registra sus comandos', async () => {
+  it('arranca con VS Code, sin que nadie abra su vista', async () => {
     const ext = vscode.extensions.getExtension('argalla.sessionkeeper');
     assert.ok(ext, 'la extensión debería estar instalada');
-    await ext!.activate();
+    // Nada de `activate()` aquí: la vigilancia continua depende de que se active ella sola.
+    const limit = Date.now() + 20_000;
+    while (!ext!.isActive && Date.now() < limit) {
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    assert.ok(ext!.isActive, 'debería activarse al terminar de arrancar');
+  });
 
+  it('registra sus comandos', async () => {
     const commands = await vscode.commands.getCommands(true);
     for (const id of [
       'sessionkeeper.backupAll',
@@ -41,9 +48,6 @@ describe('SessionKeeper (integración)', function () {
   it('copia la sesión de prueba entera, con su subagente', async () => {
     await vscode.commands.executeCommand('sessionkeeper.backupAll');
 
-    // Deja tiempo a que termine la notificación de progreso.
-    await new Promise((r) => setTimeout(r, 1500));
-
     const files = walk(VAULT);
     assert.ok(files.some((f) => f.endsWith('manifest.json')), 'debería haber manifest');
     assert.ok(files.some((f) => f.endsWith('RESTORE.md')), 'debería haber instrucciones de recuperación');
@@ -51,7 +55,7 @@ describe('SessionKeeper (integración)', function () {
     assert.ok(files.some((f) => f.includes(SESSION) && f.endsWith('meta.json')), 'debería haber meta de la sesión');
 
     const chunks = files.filter((f) => f.endsWith('.gz'));
-    assert.ok(chunks.length >= 2, `debería haber al menos 2 trozos (transcripción y subagente), hay ${chunks.length}`);
+    assert.strictEqual(chunks.length, 3, 'transcripción, subagente y memoria del proyecto');
   });
 
   it('no escribe nada fuera del almacén', async () => {
@@ -68,5 +72,19 @@ describe('SessionKeeper (integración)', function () {
     assert.ok(doc, 'debería abrirse un documento');
     assert.strictEqual(doc!.languageId, 'markdown');
     assert.ok(doc!.getText().includes('SessionKeeper'), 'el informe debería llevar cabecera');
+    assert.ok(!/\p{Extended_Pictographic}/u.test(doc!.getText()), 'sin emojis');
+  });
+
+  it('la sesión copiada se puede exportar desde el menú', async () => {
+    const session = {
+      provider: 'claude-code',
+      projectSlug: 'c--tmp-demo',
+      sessionId: SESSION,
+      origin: 'disk',
+      parts: [{ kind: 'main', rel: 'main.jsonl', path: path.join(CLAUDE_HOME, 'projects', 'c--tmp-demo', `${SESSION}.jsonl`), size: 1, mtimeMs: 1 }],
+    };
+    await vscode.commands.executeCommand('sessionkeeper.exportSession', { kind: 'session', view: { session } });
+    const text = vscode.window.activeTextEditor?.document.getText() ?? '';
+    assert.ok(text.includes('arregla el login') && text.includes('hecho'), text);
   });
 });

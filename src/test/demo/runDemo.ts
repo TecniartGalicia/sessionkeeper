@@ -10,9 +10,10 @@ import { runTests } from '@vscode/test-electron';
  *
  * Uso: npm run demo  (y en paralelo, el script de captura de ventana)
  */
-function entry(type: string, text: string, minutesAgo: number): string {
+function entry(type: string, text: string, minutesAgo: number, cwd?: string): string {
   return JSON.stringify({
     type,
+    cwd,
     timestamp: new Date(Date.now() - minutesAgo * 60_000).toISOString(),
     message: { role: type, content: [{ type: 'text', text }] },
   });
@@ -35,10 +36,10 @@ async function main(): Promise<void> {
   ];
 
   const prompts = [
-    'arregla el 500 al aplicar un cupón caducado',
-    'por qué el webhook de pagos llega dos veces',
-    'migra el cálculo de IVA a la nueva tabla',
-    'revisa por qué la app pierde la sesión al volver del pago',
+    'Fix the 500 when an expired coupon is applied',
+    'Why does the payments webhook arrive twice',
+    'Move the VAT calculation to the new table',
+    'App loses the session when coming back from checkout',
   ];
 
   let n = 0;
@@ -48,16 +49,16 @@ async function main(): Promise<void> {
     for (const id of ids) {
       const lines: string[] = [];
       for (let i = 0; i < 40; i++) {
-        lines.push(entry(i % 2 ? 'assistant' : 'user', i === 0 ? prompts[n % prompts.length] : `paso ${i}: ${'detalle '.repeat(20)}`, 600 - i));
+        lines.push(entry(i % 2 ? 'assistant' : 'user', i === 0 ? prompts[n % prompts.length] : `step ${i}: ${'detail '.repeat(20)}`, 600 - i, slug.replace('c--work-', 'C:\\work\\')));
       }
       fs.writeFileSync(path.join(dir, `${id}.jsonl`), lines.join('\n') + '\n');
       const subagents = path.join(dir, id, 'subagents');
       fs.mkdirSync(subagents, { recursive: true });
-      fs.writeFileSync(path.join(subagents, 'agent-1.jsonl'), entry('assistant', 'subagente: repaso de los tests', 300) + '\n');
+      fs.writeFileSync(path.join(subagents, 'agent-1.jsonl'), entry('assistant', 'subagent: going over the tests', 300) + '\n');
       n++;
     }
     fs.mkdirSync(path.join(dir, 'memory'), { recursive: true });
-    fs.writeFileSync(path.join(dir, 'memory', 'MEMORY.md'), '# decisiones del proyecto\n');
+    fs.writeFileSync(path.join(dir, 'memory', 'MEMORY.md'), '# project decisions\n');
   }
 
   fs.writeFileSync(path.join(claudeHome, 'settings.json'), JSON.stringify({ model: 'demo' }, null, 2));
@@ -69,6 +70,7 @@ async function main(): Promise<void> {
     userSettings,
     JSON.stringify(
       {
+        'sessionkeeper.warnBeforeCleanup': false,
         'sessionkeeper.claudeHome': claudeHome,
         'sessionkeeper.vaultPath': vault,
         'workbench.colorTheme': 'Default Dark Modern',
@@ -84,7 +86,9 @@ async function main(): Promise<void> {
   );
 
   try {
+    const vscodeExecutablePath = process.env.SK_VSCODE_EXE || undefined;
     await runTests({
+      ...(vscodeExecutablePath ? { vscodeExecutablePath } : {}),
       extensionDevelopmentPath: path.resolve(__dirname, '../../../'),
       extensionTestsPath: path.resolve(__dirname, './index'),
       launchArgs: [

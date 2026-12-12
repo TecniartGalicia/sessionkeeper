@@ -1,38 +1,12 @@
 import * as fs from 'fs';
-import * as path from 'path';
-import type { DiscoveredSession } from './discover';
+import type { Breathe } from './breathe';
+import { isMemory, MAIN_REL } from './discover';
 import { readRange } from './hash';
+import { msg, t } from './i18n';
 import { claudeHome, type Env } from './paths';
-import { formatBytes, sessionStatus, vaultSize } from './status';
-
-export interface RetentionSetting {
-  /** Días declarados, o `undefined` si nadie lo ha puesto (entonces rige el valor por defecto). */
-  readonly days?: number;
-  readonly source: 'settings.json' | 'settings.local.json' | 'default';
-}
-
-/** El valor por defecto documentado por Anthropic. Mínimo 1: `0` es un error de validación. */
-export const DEFAULT_CLEANUP_DAYS = 30;
-export const MIN_CLEANUP_DAYS = 1;
-/** Lo que se escribe para "desactivar" la limpieza sin romper la validación (~100 años). */
-export const DISABLE_CLEANUP_DAYS = 36500;
-
-export function readRetention(env: Env, homeOverride?: string): RetentionSetting {
-  const home = claudeHome(env, homeOverride);
-  for (const file of ['settings.local.json', 'settings.json'] as const) {
-    try {
-      const raw = JSON.parse(fs.readFileSync(path.join(home, file), 'utf8')) as {
-        cleanupPeriodDays?: unknown;
-      };
-      if (typeof raw.cleanupPeriodDays === 'number') {
-        return { days: raw.cleanupPeriodDays, source: file };
-      }
-    } catch {
-      /* si no existe o no parsea, se sigue buscando */
-    }
-  }
-  return { source: 'default' };
-}
+import { DEFAULT_CLEANUP_DAYS, DISABLE_CLEANUP_DAYS, type RetentionSetting } from './retention';
+import { pastRetention, type Watched } from './risk';
+import { formatBytes, needsBackup } from './status';
 
 export type FindingLevel = 'info' | 'warn' | 'risk';
 
@@ -44,12 +18,22 @@ export interface Finding {
 
 export interface DoctorInput {
   readonly env: Env;
-  readonly sessions: readonly DiscoveredSession[];
-  readonly vaultRoot: string;
+  readonly views: readonly Watched[];
+  readonly vaultBytes: number;
   readonly retention: RetentionSetting;
   readonly now: number;
   readonly homeOverride?: string;
+  readonly breathe?: Breathe;
 }
+
+const LEVEL_LABEL: Record<FindingLevel, string> = {
+  risk: msg('At risk'),
+  warn: msg('Worth a look'),
+  info: msg('For your information'),
+};
+
+/** Una sesión que se está escribiendo acaba a medias por definición: no es un hallazgo. */
+const IN_PROGRESS_MS = 10 * 60 * 1000;
 
 /** Última línea del fichero: ¿está completa? Solo lectura, y solo de la cola. */
 export function tailIsComplete(file: string): boolean {
@@ -58,11 +42,17 @@ export function tailIsComplete(file: string): boolean {
     if (size === 0) {
       return false;
     }
-    const tail = readRange(file, Math.max(0, size - 65536), Math.min(65536, size)).toString('utf8');
+    const from = Math.max(0, size - 65536);
+    const tail = readRange(file, from, Math.min(65536, size)).toString('utf8');
     const lines = tail.split('\n').filter((l) => l.trim());
     const last = lines[lines.length - 1];
     if (!last) {
       return false;
+    }
+    if (lines.length === 1 && from > 0) {
+      // Una última línea más larga que la ventana: no se ve dónde empieza, así que basta con
+      // que termine como termina un objeto.
+      return last.trimEnd().endsWith('}');
     }
     JSON.parse(last);
     return true;
@@ -71,78 +61,119 @@ export function tailIsComplete(file: string): boolean {
   }
 }
 
-export function runDoctor(input: DoctorInput): { findings: Finding[]; markdown: string } {
-  const { env, sessions, vaultRoot, retention, now } = input;
+export async function runDoctor(input: DoctorInput): Promise<{ findings: Finding[]; markdown: string }> {
+  const { env, views, retention, now } = input;
   const findings: Finding[] = [];
 
-  const days = retention.days ?? DEFAULT_CLEANUP_DAYS;
-  const cutoff = now - days * 24 * 60 * 60 * 1000;
-  const atRisk = sessions.filter((s) => s.lastModified < cutoff);
-  const unprotected = atRisk.filter((s) => sessionStatus(vaultRoot, s).state === 'new');
+  const sessions = views.filter((v) => !isMemory(v.session));
+  const onDisk = sessions.filter((v) => v.session.origin === 'disk');
+  const memories = views.filter((v) => isMemory(v.session));
 
-  if (retention.source === 'default') {
+  const days = retention.days ?? DEFAULT_CLEANUP_DAYS;
+  const overdue = pastRetention(views, retention, now);
+  const unprotected = overdue.filter((v) => needsBackup(v.status));
+  const counts = t('Sessions older than that: {0}. Without an up-to-date copy: {1}.', overdue.length, unprotected.length);
+
+  if (days >= DISABLE_CLEANUP_DAYS) {
     findings.push({
-      level: atRisk.length ? 'risk' : 'warn',
-      title: `Retención en su valor por defecto (${DEFAULT_CLEANUP_DAYS} días)`,
-      detail:
-        `Nadie ha declarado \`cleanupPeriodDays\`, así que rige el valor por defecto. Si la limpieza está activa, ` +
-        `Claude Code borra al arrancar las sesiones más antiguas que ese plazo, sin aviso ni papelera. ` +
-        (atRisk.length
-          ? `Aquí hay **${atRisk.length}** por encima del plazo, **${unprotected.length}** de ellas sin copia.`
-          : `Ahora mismo no hay ninguna por encima del plazo.`),
+      level: 'info',
+      title: t('Retention: {0} days ({1})', days, retention.source),
+      detail: t('Automatic cleanup is effectively off.'),
+    });
+  } else if (retention.source === 'default') {
+    findings.push({
+      level: unprotected.length ? 'risk' : 'warn',
+      title: t('Retention at its default value ({0} days)', DEFAULT_CLEANUP_DAYS),
+      detail: `${t('Nobody has set `cleanupPeriodDays`, so the default applies. When cleanup is active, Claude Code deletes sessions older than that on startup, with no warning and no recycle bin.')} ${counts}`,
     });
   } else {
     findings.push({
-      level: days >= DISABLE_CLEANUP_DAYS ? 'info' : atRisk.length ? 'risk' : 'warn',
-      title: `Retención: ${days} días (${retention.source})`,
-      detail:
-        days >= DISABLE_CLEANUP_DAYS
-          ? 'La limpieza automática está efectivamente desactivada.'
-          : `${atRisk.length} sesiones superan el plazo; ${unprotected.length} de ellas no tienen copia.`,
+      level: unprotected.length ? 'risk' : 'warn',
+      title: t('Retention: {0} days ({1})', days, retention.source),
+      detail: counts,
     });
   }
 
-  const orphans = sessions.filter((s) => sessionStatus(vaultRoot, s).state === 'orphan');
+  const pending = onDisk.filter((v) => needsBackup(v.status));
+  if (pending.length) {
+    findings.push({
+      level: 'warn',
+      title: t('Sessions without an up-to-date copy: {0}', pending.length),
+      detail: t('Never copied: {0}.', pending.filter((v) => v.status.state === 'new').length),
+    });
+  }
+
+  const orphans = sessions.filter((v) => v.status.state === 'orphan');
   if (orphans.length) {
     findings.push({
       level: 'info',
-      title: `${orphans.length} sesiones ya solo existen aquí`,
-      detail: 'Su original desapareció del disco. La copia es lo único que queda: se puede restaurar.',
+      title: t('Sessions that now exist only in the vault: {0}', orphans.length),
+      detail: t('Their original is gone from the disk. The copy is all that is left, and it can be restored.'),
     });
   }
 
-  const broken = sessions.filter((s) => !tailIsComplete(s.parts[0]?.path ?? ''));
-  if (broken.length) {
+  let lost = 0;
+  let affected = 0;
+  for (const { session } of onDisk) {
+    const gone = session.parts.filter((p) => p.gone).length;
+    lost += gone;
+    affected += gone ? 1 : 0;
+  }
+  if (lost) {
+    findings.push({
+      level: 'info',
+      title: t('Sessions that have lost files since they were copied: {0}', affected),
+      detail: t('Subagent or tool files no longer on disk: {0}. Restoring the session puts them back.', lost),
+    });
+  }
+
+  let broken = 0;
+  for (const { session } of onDisk) {
+    await input.breathe?.();
+    const main = session.parts.find((p) => p.rel === MAIN_REL);
+    if (main && now - main.mtimeMs > IN_PROGRESS_MS && !tailIsComplete(main.path)) {
+      broken++;
+    }
+  }
+  if (broken) {
     findings.push({
       level: 'warn',
-      title: `${broken.length} sesiones acaban en una línea incompleta`,
-      detail: 'Suele ser una sesión en curso. Si no lo es, el fichero se cortó a medias.',
+      title: t('Sessions ending in an incomplete line: {0}', broken),
+      detail: t('Nothing has been written there for a while, so the file was probably cut short.'),
     });
   }
 
-  const totalBytes = sessions.reduce((n, s) => n + s.totalBytes, 0);
-  const heavy = sessions.filter((s) => s.totalBytes > 50 * 1024 * 1024);
+  if (memories.length) {
+    const missing = memories.filter((v) => needsBackup(v.status)).length;
+    findings.push({
+      level: missing ? 'warn' : 'info',
+      title: t('Projects with memory: {0}', memories.length),
+      detail: missing
+        ? t('With changes that are not in the vault yet: {0}.', missing)
+        : t('All of it is copied. Cleanup does not touch it, but nothing else keeps a copy either.'),
+    });
+  }
+
+  const totalBytes = onDisk.reduce((n, v) => n + v.session.totalBytes, 0);
+  const heavy = onDisk.filter((v) => v.session.totalBytes > 50 * 1024 * 1024).length;
   findings.push({
     level: 'info',
-    title: `${sessions.length} sesiones, ${formatBytes(totalBytes)} en disco`,
-    detail: `${heavy.length} pasan de 50 MB. El almacén ocupa ${formatBytes(vaultSize(vaultRoot))}.`,
+    title: t('Sessions on disk: {0} ({1})', onDisk.length, formatBytes(totalBytes)),
+    detail: t('Over 50 MB: {0}. The vault takes up {1}.', heavy, formatBytes(input.vaultBytes)),
   });
 
-  const icon = (l: FindingLevel): string => (l === 'risk' ? '🔴' : l === 'warn' ? '🟠' : '🔵');
   const markdown = [
-    '# SessionKeeper — diagnóstico',
+    `# ${t('SessionKeeper: what is at risk')}`,
     '',
     `_${new Date(now).toISOString()} · ${claudeHome(env, input.homeOverride)}_`,
     '',
-    ...findings.flatMap((f) => [`## ${icon(f.level)} ${f.title}`, '', f.detail, '']),
+    ...findings.flatMap((f) => [`## ${f.title}`, '', `**${t(LEVEL_LABEL[f.level])}.** ${f.detail}`, '']),
     '---',
     '',
-    'Este informe **no modifica nada**. Las acciones que escriben (copiar, restaurar, ajustar la',
-    'retención) piden confirmación, guardan copia previa y se pueden deshacer.',
+    t('This report **changes nothing**. Anything that writes (restoring) asks first and saves what was there.'),
     '',
-    'Nota honesta sobre la retención: Claude Code **pausa** su limpieza cuando no puede determinar',
-    'con seguridad el plazo, así que "en riesgo" significa *si la limpieza está activa*, no que vaya',
-    'a ocurrir con certeza.',
+    t('About retention: Claude Code **pauses** its cleanup when it cannot tell the period for sure, so "at risk" means *if cleanup is active*, not that it will certainly happen.'),
+    '',
   ].join('\n');
 
   return { findings, markdown };

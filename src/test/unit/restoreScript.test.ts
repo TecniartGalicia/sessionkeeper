@@ -21,11 +21,11 @@ describe('restore.mjs (recuperación sin la extensión)', () => {
   });
   afterEach(() => box.dispose());
 
-  it('recupera todos los ficheros del almacén con node pelado', () => {
+  it('recupera todos los ficheros del almacén con node pelado', async () => {
     writeSession(box, SLUG, SESSION, { messages: 5, subagents: 2, toolResults: 1 });
     const keeper = new Keeper({ env: box.env, vaultPath: box.vault, claudeHome: box.claudeHome });
-    const sessions = discoverClaude(box.env).sessions;
-    keeper.backup(sessions);
+    const sessions = (await discoverClaude(box.env)).sessions;
+    await keeper.backup(sessions);
 
     const script = path.join(keeper.vaultRoot, 'restore.mjs');
     assert.ok(fs.existsSync(script), 'el almacén debe llevar su propio script');

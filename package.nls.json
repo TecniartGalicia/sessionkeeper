@@ -3,8 +3,8 @@
   "welcome.empty": "No agent sessions found yet.\n[Show storage locations](command:sessionkeeper.showStorage)\n\nSessionKeeper reads Claude Code's local session files and keeps a versioned copy in a folder you choose.",
   "cmd.backupAll": "Back up all sessions now",
   "cmd.backupSession": "Back up this session",
-  "cmd.restoreSession": "Restore this session…",
-  "cmd.exportSession": "Export as Markdown",
+  "cmd.restoreSession": "Restore a session…",
+  "cmd.exportSession": "Export a session as Markdown",
   "cmd.doctor": "Doctor: what's at risk",
   "cmd.refresh": "Refresh",
   "cmd.openVault": "Open the vault folder",
@@ -17,5 +17,7 @@
   "cmd.pro.deactivate": "Pro: remove licence from this machine",
   "cmd.pro.status": "Pro: licence status",
   "cmd.pro.buy": "Pro: get a licence",
-  "cfg.autoBackup": "Keep sessions backed up continuously, without pressing anything (**Pro**). Backing up by hand is always free."
+  "cfg.autoBackup": "Keep sessions backed up continuously, from the moment VS Code starts and without pressing anything (**Pro**). Backing up by hand is always free.",
+  "cfg.maxVaultSizeGB": "Size limit of the vault, in GB on disk. When it is reached, copying stops and you are told; nothing is ever deleted to make room. `0` means no limit.",
+  "cfg.warnBeforeCleanup": "Warn, at most once a day, when Claude Code sessions without an up-to-date copy are about to pass the cleanup period (`cleanupPeriodDays`, 30 days by default)."
 }

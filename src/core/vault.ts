@@ -2,7 +2,9 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { sha256 } from './hash';
 import { vaultProjectDirName } from './paths';
+import type { Breathe } from './breathe';
 import type { DiscoveredSession, Provider } from './discover';
+import { t } from './i18n';
 
 export const VAULT_FORMAT = 1;
 
@@ -34,6 +36,8 @@ export interface PartState {
   midHash: string;
   chunks: ChunkRecord[];
   updatedAt: string;
+  /** `mtime` del original en la última comprobación: si no ha cambiado, no hace falta releerlo. */
+  sourceMtimeMs?: number;
   /** Puesto a true cuando se abre una generación posterior; la cerrada sigue restaurable. */
   closed: boolean;
 }
@@ -51,6 +55,9 @@ export interface SessionMeta {
   sourceRoot: string;
   /** Ruta original de cada parte, para poder restaurarla cuando ya no exista en disco. */
   parts?: { rel: string; path: string }[];
+  /** Para reconocerla cuando el original ya no esté. */
+  title?: string;
+  cwd?: string;
 }
 
 /** Permisos del almacén: solo el dueño. Las transcripciones pueden contener credenciales. */
@@ -66,6 +73,19 @@ function sleepBusy(ms: number): void {
   }
 }
 
+/** La carpeta casi siempre existe ya: se crea solo si falta, en vez de preguntarlo cada vez. */
+function openCreatingDir(file: string): number {
+  try {
+    return fs.openSync(file, 'w', FILE_MODE);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+      throw err;
+    }
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: DIR_MODE });
+    return fs.openSync(file, 'w', FILE_MODE);
+  }
+}
+
 /**
  * Escritura atómica: temporal + `rename`, con `fsync` antes de renombrar.
  *
@@ -74,9 +94,8 @@ function sleepBusy(ms: number): void {
  * de 2.000 escrituras** del mismo fichero. Sin reintento, ese 6 % aborta la copia entera.
  */
 export function writeAtomic(file: string, data: Buffer | string): void {
-  fs.mkdirSync(path.dirname(file), { recursive: true, mode: DIR_MODE });
   const tmp = `${file}.tmp-${process.pid}`;
-  const fd = fs.openSync(tmp, 'w', FILE_MODE);
+  const fd = openCreatingDir(tmp);
   try {
     fs.writeFileSync(fd, data);
     fs.fsyncSync(fd);
@@ -123,39 +142,73 @@ export function readJson<T>(file: string): T | undefined {
   try {
     return JSON.parse(raw) as T;
   } catch (err) {
-    throw new Error(`${file} no es JSON legible: ${err instanceof Error ? err.message : String(err)}`);
+    throw new Error(t('{0} is not readable JSON: {1}', file, err instanceof Error ? err.message : String(err)));
   }
 }
 
-/** Restos de escrituras atómicas interrumpidas. Se barren al abrir el almacén. */
-export function sweepTempFiles(dir: string): number {
-  let removed = 0;
-  let entries: fs.Dirent[];
-  try {
-    entries = fs.readdirSync(dir, { withFileTypes: true });
-  } catch {
-    return 0;
-  }
-  for (const entry of entries) {
-    const full = path.join(dir, entry.name);
-    if (entry.isDirectory()) {
-      removed += sweepTempFiles(full);
-    } else if (/\.tmp-\d+$/.test(entry.name)) {
+/**
+ * Recorre el almacén una vez y devuelve lo que ocupa; de paso puede borrar los restos de
+ * escrituras atómicas interrumpidas. Lo segundo solo con el lock cogido: un temporal de otra
+ * ventana que está copiando ahora mismo no es un resto.
+ */
+export async function scanVault(
+  dir: string,
+  options: { readonly sweepTemp?: boolean; readonly breathe?: Breathe } = {},
+): Promise<{ bytes: number; swept: number }> {
+  let bytes = 0;
+  let swept = 0;
+  const walk = async (current: string): Promise<void> => {
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(current, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    await options.breathe?.();
+    for (const entry of entries) {
+      const full = path.join(current, entry.name);
+      if (entry.isDirectory()) {
+        await walk(full);
+        continue;
+      }
       try {
-        fs.rmSync(full, { force: true });
-        removed++;
+        if (options.sweepTemp && /\.tmp-\d+$/.test(entry.name)) {
+          fs.rmSync(full, { force: true });
+          swept++;
+          continue;
+        }
+        bytes += fs.statSync(full).size;
       } catch {
-        /* si otro proceso lo está escribiendo ahora mismo, se deja */
+        /* puede desaparecer entre el listado y el stat, o estar abierto por otro */
       }
     }
-  }
-  return removed;
+  };
+  await walk(dir);
+  return { bytes, swept };
 }
 
 /** Identificador de equipo: evita que dos máquinas choquen en una carpeta sincronizada. */
 export function hostId(hostname: string): string {
   const clean = hostname.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
   return `${clean.slice(0, 24) || 'host'}-${sha256(hostname).slice(0, 6)}`;
+}
+
+/** Tope por defecto del almacén, medido en lo que ocupa de verdad (comprimido). */
+export const DEFAULT_BUDGET_BYTES = 10 * 1024 * 1024 * 1024;
+/**
+ * El que escribían las versiones anteriores, que además contaban bytes sin comprimir. Si el
+ * manifiesto lo conserva es que nadie lo eligió: se trata como «sin decidir».
+ */
+const LEGACY_BUDGET_BYTES = 2 * 1024 * 1024 * 1024;
+
+/** Manda el ajuste; si no lo hay, lo que alguien pusiera a mano en el manifiesto. 0 = sin tope. */
+export function effectiveBudget(manifest: VaultManifest, configured?: number): number {
+  if (configured !== undefined) {
+    return configured;
+  }
+  return manifest.budgetBytes === LEGACY_BUDGET_BYTES || typeof manifest.budgetBytes !== 'number'
+    ? DEFAULT_BUDGET_BYTES
+    : manifest.budgetBytes;
 }
 
 export function ensureManifest(vaultRoot: string, host: string): VaultManifest {
@@ -168,7 +221,7 @@ export function ensureManifest(vaultRoot: string, host: string): VaultManifest {
     formatVersion: VAULT_FORMAT,
     hostId: host,
     createdAt: new Date().toISOString(),
-    budgetBytes: 2 * 1024 * 1024 * 1024,
+    budgetBytes: DEFAULT_BUDGET_BYTES,
   };
   writeAtomic(file, JSON.stringify(manifest, null, 2));
   return manifest;
@@ -210,7 +263,11 @@ export const MAX_SUPPORTED_FORMAT = VAULT_FORMAT;
 export function assertReadableFormat(manifest: VaultManifest | undefined): void {
   if (manifest && manifest.formatVersion > MAX_SUPPORTED_FORMAT) {
     throw new Error(
-      `este almacén usa el formato ${manifest.formatVersion} y esta versión de SessionKeeper entiende hasta el ${MAX_SUPPORTED_FORMAT}: actualiza la extensión`,
+      t(
+        'This vault uses format {0} and this version of SessionKeeper understands up to {1}: update the extension.',
+        manifest.formatVersion,
+        MAX_SUPPORTED_FORMAT,
+      ),
     );
   }
 }

@@ -1,5 +1,6 @@
 import * as fs from 'fs';
 import * as path from 'path';
+import { t } from './i18n';
 import { readJson, writeAtomic } from './vault';
 
 /**
@@ -26,7 +27,7 @@ export interface VaultLock {
 
 export class LockedError extends Error {
   constructor(public readonly owner: LockData) {
-    super(`el almacén lo está usando otro proceso (pid ${owner.pid} en ${owner.host})`);
+    super(t('Another window is using the vault right now (pid {0} on {1}). Try again in a moment.', owner.pid, owner.host));
     this.name = 'LockedError';
   }
 }

@@ -1,8 +1,10 @@
 import * as fs from 'fs';
 import * as path from 'path';
-import { planPart } from './backup';
-import type { DiscoveredSession } from './discover';
-import { latestGeneration, partDir, readJson, sessionDir, type PartState, type SessionMeta } from './vault';
+import { isUnchanged, planPart } from './backup';
+import type { Breathe } from './breathe';
+import { isMemory, MAIN_REL, type DiscoveredSession } from './discover';
+import { readMetaCached, readStateCached } from './stateCache';
+import { latestGeneration, partDir, sessionDir, statePath, type SessionMeta } from './vault';
 
 export type BackupState =
   /** Nunca se ha copiado. */
@@ -22,129 +24,106 @@ export interface SessionStatus {
   readonly generations: number;
 }
 
+export function needsBackup(status: SessionStatus): boolean {
+  return status.state === 'new' || status.state === 'pending';
+}
+
 /**
- * Caché del estado de cada parte, invalidada por el `mtime` del propio `gen.json`.
- *
- * Refrescar el árbol o dar una vuelta el vigilante leía y parseaba un `gen.json` por parte: con
- * 60 sesiones son 180 lecturas para no enterarse de nada. Ahora es un `stat` por parte, y solo
- * se lee de verdad lo que ha cambiado.
+ * Último estado calculado de cada sesión. Toda copia reescribe `meta.json`, así que si ni el
+ * original ni ese fichero han cambiado, el estado tampoco: con sesiones de mil partes es la
+ * diferencia entre un `stat` y varios miles en cada refresco.
  */
-const stateCache = new Map<string, { mtimeMs: number; size: number; state: PartState | undefined }>();
+const statusCache = new Map<string, { signature: string; status: SessionStatus }>();
 
-function readStateCached(file: string): PartState | undefined {
-  let st: fs.Stats;
+function signatureOf(session: DiscoveredSession, metaFile: string): string {
+  let meta = 'none';
   try {
-    st = fs.statSync(file);
+    const st = fs.statSync(metaFile);
+    meta = `${st.mtimeMs}:${st.size}:${st.ino}`;
   } catch {
-    stateCache.delete(file);
-    return undefined;
+    /* sin copia todavía */
   }
-  const hit = stateCache.get(file);
-  if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) {
-    return hit.state;
+  let bytes = 0;
+  let times = 0;
+  let gone = 0;
+  for (const part of session.parts) {
+    bytes += part.size;
+    times += part.mtimeMs;
+    gone += part.gone ? 1 : 0;
   }
-  const state = readJson<PartState>(file);
-  stateCache.set(file, { mtimeMs: st.mtimeMs, size: st.size, state });
-  return state;
+  return [meta, session.parts.length, bytes, times, gone].join('|');
 }
 
-function statSize(file: string): number | undefined {
-  try {
-    return fs.statSync(file).size;
-  } catch {
-    return undefined;
+/** Compara lo descubierto con lo copiado. Los tamaños y fechas son los del descubrimiento. */
+export async function sessionStatus(
+  vaultRoot: string,
+  session: DiscoveredSession,
+  breathe?: Breathe,
+): Promise<SessionStatus> {
+  const dir = sessionDir(vaultRoot, session);
+  const metaFile = path.join(dir, 'meta.json');
+  const signature = signatureOf(session, metaFile);
+  const hit = statusCache.get(dir);
+  if (hit?.signature === signature) {
+    return hit.status;
   }
+  const status = await compute(vaultRoot, session, metaFile, breathe);
+  statusCache.set(dir, { signature, status });
+  return status;
 }
 
-export function sessionStatus(vaultRoot: string, session: DiscoveredSession): SessionStatus {
-  const meta = readJson<SessionMeta>(path.join(sessionDir(vaultRoot, session), 'meta.json'));
+async function compute(
+  vaultRoot: string,
+  session: DiscoveredSession,
+  metaFile: string,
+  breathe?: Breathe,
+): Promise<SessionStatus> {
+  let meta: Readonly<SessionMeta> | undefined;
+  try {
+    meta = readMetaCached(metaFile);
+  } catch {
+    meta = undefined; // ilegible: la próxima copia la reescribe
+  }
 
+  const memory = isMemory(session);
   let pending = 0;
   let copied = 0;
   let generations = 0;
   let anyState = false;
-  let allMissing = session.parts.length > 0;
 
   for (const part of session.parts) {
+    await breathe?.();
     const base = partDir(vaultRoot, session, part.rel);
     const gen = latestGeneration(base);
-    if (gen > 0) {
+    const state = gen > 0 ? readStateCached(statePath(base, gen)) : undefined;
+    if (memory || part.rel === MAIN_REL) {
       generations = Math.max(generations, gen);
-      const state = readStateCached(path.join(base, `gen-${String(gen).padStart(3, '0')}`, 'gen.json'));
-      if (state) {
-        anyState = true;
-        copied += state.copiedBytes;
-      }
-      // Atajo barato: un `stat` decide. Si el fichero está y su tamaño es el ya copiado,
-      // no hace falta leer las puntas; refrescar el árbol con cientos de partes tiene que
-      // costar `stat`, no 128 KB por parte. Pero el `stat` es obligatorio: sin él, una
-      // sesión reconstruida desde el almacén parecería copiada en vez de huérfana.
-      const live = statSize(part.path);
-      if (state && live === state.copiedBytes) {
-        allMissing = false;
-      } else if (state && live === undefined) {
-        // el original ya no está
-      } else {
-        const plan = planPart(part.path, part.rel, state);
-        if (plan.action === 'append' || plan.action === 'new-generation') {
-          pending += plan.pending;
-        }
-        if (plan.action !== 'missing') {
-          allMissing = false;
-        }
-      }
-    } else {
-      allMissing = false;
-      pending += part.size;
+    }
+    if (state) {
+      anyState = true;
+      copied += state.copiedBytes;
+    }
+    if (part.gone || (state && isUnchanged(part, state))) {
+      continue;
+    }
+    // Aquí ya hay que leer las puntas del fichero: o ha cambiado, o no consta cuándo se comprobó.
+    const plan = planPart(part.path, part.rel, state);
+    if (plan.action === 'append' || plan.action === 'new-generation') {
+      pending += plan.pending;
     }
   }
 
+  const orphan = memory
+    ? session.parts.every((p) => p.gone)
+    : session.parts.some((p) => p.rel === MAIN_REL && p.gone);
+  const base = { copiedBytes: copied, lastBackupAt: meta?.lastBackupAt, generations };
+  if (orphan) {
+    return { ...base, state: 'orphan', pendingBytes: 0 };
+  }
   if (!anyState && !meta) {
-    return { state: 'new', pendingBytes: pending, copiedBytes: 0, generations: 0 };
+    return { ...base, state: 'new', pendingBytes: pending };
   }
-  if (allMissing) {
-    return {
-      state: 'orphan',
-      pendingBytes: 0,
-      copiedBytes: copied,
-      lastBackupAt: meta?.lastBackupAt,
-      generations,
-    };
-  }
-  return {
-    state: pending > 0 ? 'pending' : 'backed-up',
-    pendingBytes: pending,
-    copiedBytes: copied,
-    lastBackupAt: meta?.lastBackupAt,
-    generations,
-  };
-}
-
-/** Tamaño total del almacén, para el presupuesto y el informe. */
-export function vaultSize(vaultRoot: string): number {
-  let total = 0;
-  const walk = (dir: string): void => {
-    let entries: fs.Dirent[];
-    try {
-      entries = fs.readdirSync(dir, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    for (const entry of entries) {
-      const full = path.join(dir, entry.name);
-      if (entry.isDirectory()) {
-        walk(full);
-      } else {
-        try {
-          total += fs.statSync(full).size;
-        } catch {
-          /* el fichero puede desaparecer entre readdir y stat */
-        }
-      }
-    }
-  };
-  walk(vaultRoot);
-  return total;
+  return { ...base, state: pending > 0 ? 'pending' : 'backed-up', pendingBytes: pending };
 }
 
 export function formatBytes(n: number): string {

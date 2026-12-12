@@ -28,7 +28,8 @@ export function collectUsed() {
   const keys = new Set();
   for (const file of walk(SRC)) {
     const src = fs.readFileSync(file, 'utf8');
-    const patterns = [new RegExp(String.raw`l10n\.t\(\s*` + stringLit, 'g')];
+    // `l10n.t(` en la interfaz; `t(` y `msg(` en el núcleo, que no conoce `vscode`.
+    const patterns = [new RegExp(String.raw`(?:\bl10n\.t|(?<![\w.])t|(?<![\w.])msg)\(\s*` + stringLit, 'g')];
     for (const re of patterns) {
       let m;
       while ((m = re.exec(src))) keys.add(unescapeTs(m[1] ?? m[2]));
