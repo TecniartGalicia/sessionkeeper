@@ -3,8 +3,8 @@
   "welcome.empty": "Todavía no se han encontrado sesiones de agente.\n[Ver dónde busca](command:sessionkeeper.showStorage)\n\nSessionKeeper lee los ficheros de sesión de Claude Code y guarda una copia versionada en la carpeta que elijas.",
   "cmd.backupAll": "Copiar todas las sesiones ahora",
   "cmd.backupSession": "Copiar esta sesión",
-  "cmd.restoreSession": "Restaurar esta sesión…",
-  "cmd.exportSession": "Exportar como Markdown",
+  "cmd.restoreSession": "Restaurar una sesión…",
+  "cmd.exportSession": "Exportar una sesión como Markdown",
   "cmd.doctor": "Diagnóstico: qué está en riesgo",
   "cmd.refresh": "Actualizar",
   "cmd.openVault": "Abrir la carpeta del almacén",
@@ -17,5 +17,7 @@
   "cmd.pro.deactivate": "Pro: quitar la licencia de este equipo",
   "cmd.pro.status": "Pro: estado de la licencia",
   "cmd.pro.buy": "Pro: conseguir una licencia",
-  "cfg.autoBackup": "Mantener las sesiones copiadas de forma continua, sin pulsar nada (**Pro**). Copiar a mano es gratis siempre."
+  "cfg.autoBackup": "Mantener las sesiones copiadas de forma continua, desde que arranca VS Code y sin pulsar nada (**Pro**). Copiar a mano es gratis siempre.",
+  "cfg.maxVaultSizeGB": "Límite de tamaño del almacén, en GB ocupados en el disco. Al llegar se deja de copiar y se avisa; nunca se borra nada para hacer sitio. `0` = sin límite.",
+  "cfg.warnBeforeCleanup": "Avisar, como mucho una vez al día, cuando haya sesiones de Claude Code sin copia al día a punto de superar el plazo de limpieza (`cleanupPeriodDays`, 30 días por defecto)."
 }

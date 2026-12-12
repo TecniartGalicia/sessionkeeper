@@ -38,6 +38,9 @@ async function main(): Promise<void> {
     path.join(project, 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee', 'subagents', 'agent-1.jsonl'),
     entry('assistant', 'subagente') + '\n',
   );
+  const memory = path.join(project, 'memory');
+  fs.mkdirSync(memory, { recursive: true });
+  fs.writeFileSync(path.join(memory, 'MEMORY.md'), '# decisiones\n');
   fs.writeFileSync(path.join(claudeHome, 'settings.json'), JSON.stringify({ model: 'test' }));
 
   const vscodeExecutablePath = process.env.SK_VSCODE_EXE || undefined;

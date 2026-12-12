@@ -1,15 +1,22 @@
+import * as path from 'path';
 import * as vscode from 'vscode';
 import { l10n } from 'vscode';
 import { currentEnv, setLogChannel } from './vscode/env';
+import { isMemory } from './core/discover';
+import { setTranslator } from './core/i18n';
 import {
   claudeDesktopSessionsDir,
   claudeHome,
   claudeProjectsDir,
   codexSessionsDir,
 } from './core/paths';
-import { formatBytes } from './core/status';
-import { Keeper } from './service/keeper';
-import { SessionsProvider, type Node } from './view/sessionsView';
+import type { RestorePlan } from './core/restore';
+import { formatBytes, needsBackup } from './core/status';
+import { Keeper, type SessionView } from './service/keeper';
+import { displayTitle, formatDate, projectsOf, SessionsProvider, type Node } from './view/sessionsView';
+import { secretsNotice, warnIfStopped } from './view/outcome';
+import { Reports } from './view/reports';
+import { RiskMonitor } from './view/riskMonitor';
 import { ProFeatures } from './pro/features';
 import { isPro } from './pro/licenseService';
 
@@ -20,18 +27,31 @@ function log(message: string): void {
 }
 
 let proFeatures: ProFeatures | undefined;
-let codexAllowed = false;
+
+const GB = 1024 * 1024 * 1024;
+/** Cuántos ficheros se nombran en el diálogo de restaurar. */
+const MAX_NAMES = 12;
 
 function keeper(): Keeper {
   const config = vscode.workspace.getConfiguration('sessionkeeper');
+  // Solo cuenta si alguien lo ha puesto: si no, manda el tope del manifiesto del almacén, que
+  // en versiones anteriores era el único sitio donde se podía cambiar.
+  const maxGb = config.inspect<number>('maxVaultSizeGB')?.globalValue;
   return new Keeper({
     env: currentEnv(),
     vaultPath: config.get<string>('vaultPath')?.trim() || undefined,
     claudeHome: config.get<string>('claudeHome')?.trim() || undefined,
     // Codex es el segundo origen y forma parte de Pro; sin licencia se ignora el ajuste,
     // pero no se toca (si la licencia vuelve, vuelve solo).
-    includeCodex: (config.get<boolean>('includeCodex') ?? false) && codexAllowed,
+    includeCodex: (config.get<boolean>('includeCodex') ?? false) && (proFeatures?.pro ?? false),
+    maxVaultBytes: typeof maxGb === 'number' ? Math.max(0, maxGb) * GB : undefined,
   });
+}
+
+function fail(name: string, err: unknown): void {
+  const message = err instanceof Error ? err.message : String(err);
+  log(`ERROR ${name}: ${message}`);
+  void vscode.window.showErrorMessage(l10n.t('SessionKeeper: {0}', message));
 }
 
 function wrap(name: string, fn: (...args: never[]) => Promise<void> | void) {
@@ -39,47 +59,85 @@ function wrap(name: string, fn: (...args: never[]) => Promise<void> | void) {
     try {
       await fn(...args);
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      log(`ERROR ${name}: ${message}`);
-      void vscode.window.showErrorMessage(l10n.t('SessionKeeper: {0}', message));
+      fail(name, err);
     }
   };
 }
 
+/**
+ * Se activa al terminar de arrancar VS Code, no al abrir la vista: la vigilancia continua que
+ * solo empieza cuando alguien se acuerda de abrir un panel no es continua. Por eso aquí no se
+ * toca el disco: el árbol se carga cuando se ve y el aviso de riesgo espera a que haya calma.
+ */
 export function activate(context: vscode.ExtensionContext): void {
+  setTranslator((message, ...args) => l10n.t(message, ...args));
   output = vscode.window.createOutputChannel('SessionKeeper');
   setLogChannel(output);
   context.subscriptions.push(output);
 
-  const provider = new SessionsProvider(keeper);
+  const provider = new SessionsProvider(keeper, log);
+  const tree = vscode.window.createTreeView('sessionkeeper.sessions', { treeDataProvider: provider });
+  const reports = new Reports();
+  let stale = false;
+  const refreshInBackground = (request = {}): void => {
+    if (!tree.visible) {
+      stale = true; // nadie lo está mirando: ya se pondrá al día al abrirlo
+      return;
+    }
+    provider.refresh(request).catch((err) => log(`ERROR refresh: ${String(err)}`));
+  };
+
   context.subscriptions.push(
-    vscode.window.registerTreeDataProvider('sessionkeeper.sessions', provider),
+    provider,
+    tree,
+    reports,
+    tree.onDidChangeVisibility(({ visible }) => {
+      if (visible && stale) {
+        stale = false;
+        refreshInBackground();
+      }
+    }),
     vscode.commands.registerCommand('sessionkeeper.refresh', wrap('refresh', () => provider.refresh())),
     vscode.commands.registerCommand('sessionkeeper.backupAll', wrap('backupAll', () => backupAll(provider))),
     vscode.commands.registerCommand('sessionkeeper.backupSession', wrap('backupSession', (node: Node) => backupOne(provider, node))),
     vscode.commands.registerCommand('sessionkeeper.restoreSession', wrap('restoreSession', (node: Node) => restore(provider, node))),
-    vscode.commands.registerCommand('sessionkeeper.exportSession', wrap('exportSession', (node: Node) => exportOne(node))),
-    vscode.commands.registerCommand('sessionkeeper.doctor', wrap('doctor', () => doctor(provider))),
+    vscode.commands.registerCommand('sessionkeeper.exportSession', wrap('exportSession', (node: Node) => exportOne(provider, node))),
+    vscode.commands.registerCommand('sessionkeeper.doctor', wrap('doctor', () => doctor(provider, reports))),
     vscode.commands.registerCommand('sessionkeeper.openVault', wrap('openVault', () => openVault())),
-    vscode.commands.registerCommand('sessionkeeper.showStorage', wrap('showStorage', () => showStorage())),
+    vscode.commands.registerCommand('sessionkeeper.showStorage', wrap('showStorage', () => showStorage(reports))),
     vscode.commands.registerCommand('sessionkeeper.showLog', () => output?.show(true)),
   );
 
-  proFeatures = new ProFeatures(context, keeper, () => provider.refresh());
-  context.subscriptions.push(proFeatures, ...proFeatures.register());
+  proFeatures = new ProFeatures(context, keeper, refreshInBackground, refreshInBackground);
+  context.subscriptions.push(
+    proFeatures,
+    ...proFeatures.register(),
+    new RiskMonitor(context.globalState, keeper, provider, () => proFeatures?.watching ?? false, log),
+  );
 
-  void isPro(context).then((pro) => {
-    codexAllowed = pro;
-    const wantsCodex = vscode.workspace.getConfiguration('sessionkeeper').get<boolean>('includeCodex', false);
-    if (wantsCodex && !pro) {
-      void ProFeatures.upsell(l10n.t('Backing up Codex sessions'));
+  // Estos dos avisos esperan a que se abra la vista: la extensión arranca ahora en todas las
+  // ventanas, y repetirlos en cada una sería publicidad.
+  let greeted = false;
+  const greet = (): void => {
+    if (!tree.visible || greeted) {
+      return;
     }
-    provider.refresh();
-  });
-
-  provider.refresh();
-  warnAboutRemote();
+    greeted = true;
+    warnAboutRemote();
+    void isPro(context).then((pro) => {
+      const wantsCodex = vscode.workspace.getConfiguration('sessionkeeper').get<boolean>('includeCodex', false);
+      if (wantsCodex && !pro) {
+        void offerCodex();
+      }
+    });
+  };
+  context.subscriptions.push(tree.onDidChangeVisibility(greet));
+  greet();
   log('activated');
+}
+
+function offerCodex(): Promise<void> {
+  return ProFeatures.upsell(l10n.t('Backing up Codex sessions'));
 }
 
 /**
@@ -101,92 +159,124 @@ function warnAboutRemote(): void {
   );
 }
 
+/** La exportación sí es un documento nuevo: se hace para guardarla o copiar de ella. */
 async function openMarkdown(content: string): Promise<void> {
   const doc = await vscode.workspace.openTextDocument({ content, language: 'markdown' });
   await vscode.window.showTextDocument(doc, { preview: true });
 }
 
+function withProgress<T>(title: string, work: () => Promise<T>): Thenable<T> {
+  return vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title }, work);
+}
+
 async function backupAll(provider: SessionsProvider): Promise<void> {
-  provider.refresh();
+  await vscode.window.withProgress({ location: { viewId: 'sessionkeeper.sessions' } }, () => provider.refresh());
   const pending = provider.sessionsNeedingBackup();
   if (!pending.length) {
+    if (provider.all.some((v) => needsBackup(v.status))) {
+      await offerCodex(); // lo único que falta es de Codex, y sin licencia no se copia
+      return;
+    }
     void vscode.window.showInformationMessage(l10n.t('Everything is already backed up.'));
     return;
   }
+  await backup(provider, pending);
+}
 
-  const k = keeper();
-  await vscode.window.withProgress(
+async function backup(provider: SessionsProvider, sessions: SessionView['session'][]): Promise<void> {
+  const outcome = await vscode.window.withProgress(
     { location: vscode.ProgressLocation.Notification, title: l10n.t('SessionKeeper: backing up'), cancellable: true },
-    async (progress, token) => {
-      const outcome = k.backup(pending, (done, total, current) => {
-        progress.report({
-          message: l10n.t('{0} of {1} · {2}', done + 1, total, current.slice(0, 8)),
-          increment: 100 / total,
-        });
-        return !token.isCancellationRequested;
+    (progress, token) => {
+      let reported = 0;
+      return keeper().backup(sessions, {
+        isCancelled: () => token.isCancellationRequested,
+        onProgress: ({ done, total, session, bytes }) => {
+          progress.report({
+            message: l10n.t('{0} of {1} · {2} · {3}', done + 1, total, formatBytes(bytes), displayTitle(session)),
+            increment: ((done - reported) * 100) / total,
+          });
+          reported = done;
+        },
       });
-
-      log(`backup: ${outcome.sessions} sesiones, ${formatBytes(outcome.bytesCopied)}`);
-      for (const rotation of outcome.rotated) {
-        log(`rotación: ${rotation}`);
-      }
-
-      provider.refresh();
-      const parts = [
-        l10n.t('{0} sessions backed up ({1})', outcome.sessions, formatBytes(outcome.bytesCopied)),
-      ];
-      if (outcome.rotated.length) {
-        parts.push(l10n.t('{0} changed on disk and got a new version', outcome.rotated.length));
-      }
-      if (outcome.secrets.length) {
-        parts.push(
-          l10n.t('credentials detected in the transcripts ({0}) — keep the vault private', outcome.secrets.map((s) => s.label).join(', ')),
-        );
-      }
-
-      if (outcome.budgetReached) {
-        void vscode.window.showWarningMessage(
-          l10n.t('Disk budget reached: nothing was deleted, but some sessions were not copied. Raise the budget in the vault manifest or free space.'),
-        );
-      }
-
-      if (outcome.errors.length) {
-        for (const failure of outcome.errors) {
-          log(`ERROR copia: ${failure}`);
-        }
-        void vscode.window.showWarningMessage(
-          l10n.t('{0} parts could not be copied — see the log', outcome.errors.length),
-          l10n.t('Show log'),
-        ).then((choice) => {
-          if (choice) {
-            output?.show(true);
-          }
-        });
-      }
-      void vscode.window.showInformationMessage(parts.join(' · '));
     },
   );
+
+  log(`backup: ${outcome.sessions} sessions, ${formatBytes(outcome.bytesCopied)}${outcome.stopped ? ` (stopped: ${outcome.stopped})` : ''}`);
+  for (const rotation of outcome.rotated) {
+    log(`new version: ${rotation}`);
+  }
+  for (const failure of outcome.errors) {
+    log(`ERROR backup: ${failure}`);
+  }
+  await provider.refresh();
+
+  void warnIfStopped(outcome);
+  if (outcome.errors.length) {
+    const showLog = l10n.t('Show log');
+    void vscode.window
+      .showWarningMessage(l10n.t('Files that could not be copied: {0} — see the log', outcome.errors.length), showLog)
+      .then((choice) => choice && output?.show(true));
+  }
+
+  const parts = [
+    outcome.stopped === 'cancelled'
+      ? l10n.t('Cancelled: {0} of {1} sessions backed up ({2})', outcome.sessions, sessions.length, formatBytes(outcome.bytesCopied))
+      : l10n.t('Sessions backed up: {0} ({1})', outcome.sessions, formatBytes(outcome.bytesCopied)),
+  ];
+  if (outcome.rotated.length) {
+    parts.push(l10n.t('rewritten on disk, with a new version: {0}', outcome.rotated.length));
+  }
+  const secrets = secretsNotice(outcome);
+  if (secrets) {
+    parts.push(secrets);
+  }
+  void vscode.window.showInformationMessage(parts.join(' · '));
 }
 
-async function backupOne(provider: SessionsProvider, node: Node): Promise<void> {
-  if (node?.kind !== 'session') {
-    await backupAll(provider);
+async function backupOne(provider: SessionsProvider, node: Node | undefined): Promise<void> {
+  if (node?.kind === 'session') {
+    if (node.view.session.provider === 'codex' && !keeper().includesCodex) {
+      await offerCodex();
+      return;
+    }
+    await backup(provider, [node.view.session]);
     return;
   }
-  const outcome = keeper().backup([node.view.session]);
-  provider.refresh();
-  void vscode.window.showInformationMessage(
-    l10n.t('Backed up {0}', formatBytes(outcome.bytesCopied)),
-  );
+  await backupAll(provider);
 }
 
-async function restore(provider: SessionsProvider, node: Node): Promise<void> {
-  if (node?.kind !== 'session') {
-    void vscode.window.showWarningMessage(l10n.t('Pick a session in the SessionKeeper view first.'));
+/** La sesión del menú o, si el comando viene de la paleta, la que se elija por su título. */
+async function pickSession(
+  provider: SessionsProvider,
+  node: Node | undefined,
+  title: string,
+  accepts: (view: SessionView) => boolean,
+): Promise<SessionView | undefined> {
+  if (node?.kind === 'session') {
+    return node.view;
+  }
+  const load = async (): Promise<(vscode.QuickPickItem & { view: SessionView })[]> => {
+    await provider.refresh();
+    return projectsOf(provider.all).flatMap((project) =>
+      project.children.filter(accepts).map((view) => ({
+        label: displayTitle(view.session),
+        description: project.label,
+        detail: `${formatDate(view.session.lastModified)} · ${formatBytes(view.session.totalBytes)}`,
+        view,
+      })),
+    );
+  };
+  const picked = await vscode.window.showQuickPick(load(), { title, matchOnDescription: true });
+  return picked?.view;
+}
+
+async function restore(provider: SessionsProvider, node: Node | undefined): Promise<void> {
+  const view = await pickSession(provider, node, l10n.t('Which session do you want to restore?'), (v) => v.status.copiedBytes > 0);
+  if (!view) {
     return;
   }
+  const { session } = view;
   const k = keeper();
-  const { session } = node.view;
 
   if (k.isLive(session)) {
     void vscode.window.showWarningMessage(
@@ -195,33 +285,115 @@ async function restore(provider: SessionsProvider, node: Node): Promise<void> {
     return;
   }
 
-  const overwriteLabel = l10n.t('Overwrite the original');
-  const sidecarLabel = l10n.t('Write next to it (.restored)');
-  const choice = await vscode.window.showWarningMessage(
-    l10n.t('Restore session {0}?', session.sessionId.slice(0, 8)),
-    { modal: true, detail: l10n.t('A copy of whatever is on disk is saved first, and can be undone. Restoring a session outside its original folder leaves a duplicate, and a duplicate makes "claude --resume" report not found.') },
-    sidecarLabel,
-    overwriteLabel,
-  );
-  if (!choice) {
+  const mainGeneration = await pickVersion(k, view);
+  if (mainGeneration === 'cancelled') {
     return;
   }
 
-  const results = k.restore(session, { overwrite: choice === overwriteLabel });
-  provider.refresh();
-  log(`restore: ${results.map((r) => `${r.rel} → ${r.target}`).join(', ')}`);
-  void vscode.window.showInformationMessage(
-    l10n.t('Restored {0} files. Previous contents saved in the vault.', results.length),
-  );
+  const plans = await withProgress(l10n.t('SessionKeeper: checking the copy'), () => k.planRestore(session, { mainGeneration }));
+  const toWrite = plans.filter((p) => !p.identical);
+  if (!toWrite.length) {
+    await offerResume(session, l10n.t('What is on disk already matches the copy: there is nothing to restore.'));
+    return;
+  }
+
+  const overwrite = await confirmRestore(session, plans, toWrite);
+  if (overwrite === undefined) {
+    return;
+  }
+
+  const results = await withProgress(l10n.t('SessionKeeper: restoring'), () => k.restore(session, { mainGeneration, overwrite }));
+  for (const r of results) {
+    log(`restore: ${r.rel} → ${r.target}${r.backedUpTo ? ` (previous: ${r.backedUpTo})` : ''}`);
+  }
+  await provider.refresh();
+
+  const done = l10n.t('Files restored: {0}.', results.length);
+  if (results.some((r) => r.mode === 'sidecar')) {
+    void vscode.window.showInformationMessage(`${done} ${l10n.t('They are next to the originals, with ".restored" in the name.')}`);
+    return;
+  }
+  const saved = results.some((r) => r.backedUpTo) ? ` ${l10n.t('What was there before is saved in the vault.')}` : '';
+  await offerResume(session, done + saved);
 }
 
-async function exportOne(node: Node): Promise<void> {
-  if (node?.kind !== 'session') {
-    void vscode.window.showWarningMessage(l10n.t('Pick a session in the SessionKeeper view first.'));
+/** Qué versión de la transcripción, si hay más de una. `undefined` es la última. */
+async function pickVersion(k: Keeper, { session }: SessionView): Promise<number | undefined | 'cancelled'> {
+  const versions = k.versions(session);
+  if (versions.length < 2) {
+    return undefined;
+  }
+  const items = versions.map((v, i) => ({
+    label: i === 0 ? l10n.t('Latest version') : l10n.t('Version {0}', v.generation),
+    description: `${formatDate(Date.parse(v.updatedAt), true)} · ${formatBytes(v.bytes)}`,
+    generation: v.generation,
+  }));
+  const picked = await vscode.window.showQuickPick(items, {
+    title: l10n.t('This session was rewritten on disk at some point. Which version do you want?'),
+  });
+  return picked ? picked.generation : 'cancelled';
+}
+
+/** `true` = encima del original, `false` = al lado, `undefined` = no hacer nada. */
+async function confirmRestore(
+  session: SessionView['session'],
+  plans: readonly RestorePlan[],
+  toWrite: readonly RestorePlan[],
+): Promise<boolean | undefined> {
+  const clashes = toWrite.filter((p) => p.exists).length;
+  const main = plans.find((p) => p.rel === 'main.jsonl') ?? plans[0];
+  const detail = [
+    l10n.t('Files to write: {0} ({1}).', toWrite.length, formatBytes(toWrite.reduce((n, p) => n + p.bytes, 0))),
+    ...(plans.length > toWrite.length
+      ? [l10n.t('Already the same on disk, will not be touched: {0}.', plans.length - toWrite.length)]
+      : []),
+    l10n.t('Folder: {0}', path.dirname(main.target)),
+  ];
+  const outdated = toWrite.filter((p) => p.outdated).length;
+  if (outdated) {
+    detail.push(l10n.t('Files whose newest copy is damaged or unfinished: {0}. An earlier one will be restored.', outdated));
+  }
+  if (isMemory(session)) {
+    // Una nota que falta puede haberse borrado a propósito: que se vea cuáles van a volver.
+    const names = toWrite.map((p) => (p.exists ? p.rel : l10n.t('{0} (no longer on disk)', p.rel)));
+    detail.push('', ...names.slice(0, MAX_NAMES), ...(names.length > MAX_NAMES ? ['…'] : []));
+  }
+  const restoreLabel = l10n.t('Restore');
+  const overwriteLabel = l10n.t('Overwrite the original');
+  const sidecarLabel = l10n.t('Write next to it (.restored)');
+  if (clashes) {
+    detail.push(
+      '',
+      l10n.t('Files there now with different contents: {0}. If you overwrite them, what is there is saved in the vault first. Copies written next to them are only for reading: Claude Code will not open them.', clashes),
+    );
+  }
+  const choice = await vscode.window.showWarningMessage(
+    l10n.t('Restore "{0}"?', displayTitle(session)),
+    { modal: true, detail: detail.join('\n') },
+    ...(clashes ? [overwriteLabel, sidecarLabel] : [restoreLabel]),
+  );
+  return choice === undefined ? undefined : choice !== sidecarLabel;
+}
+
+async function offerResume(session: SessionView['session'], message: string): Promise<void> {
+  if (isMemory(session) || session.provider !== 'claude-code') {
+    void vscode.window.showInformationMessage(message);
     return;
   }
-  const { session } = node.view;
-  const result = keeper().export(session, session.sessionId);
+  const copy = l10n.t('Copy resume command');
+  const where = session.cwd ? ` ${l10n.t('To go on with it, resume it from {0}.', session.cwd)}` : '';
+  const choice = await vscode.window.showInformationMessage(message + where, copy);
+  if (choice === copy) {
+    await vscode.env.clipboard.writeText(`claude --resume ${session.sessionId}`);
+  }
+}
+
+async function exportOne(provider: SessionsProvider, node: Node | undefined): Promise<void> {
+  const view = await pickSession(provider, node, l10n.t('Which session do you want to export?'), (v) => !isMemory(v.session));
+  if (!view) {
+    return;
+  }
+  const result = await withProgress(l10n.t('SessionKeeper: exporting'), () => keeper().export(view.session, displayTitle(view.session)));
   await openMarkdown(result.markdown);
   if (result.secrets.length) {
     void vscode.window.showWarningMessage(
@@ -230,24 +402,26 @@ async function exportOne(node: Node): Promise<void> {
   }
 }
 
-async function doctor(provider: SessionsProvider): Promise<void> {
-  provider.refresh();
-  const report = keeper().doctor(provider.all.map((v) => v.session));
-  await openMarkdown(report.markdown);
+async function doctor(provider: SessionsProvider, reports: Reports): Promise<void> {
+  const report = await withProgress(l10n.t('SessionKeeper: checking'), async () => {
+    await provider.refresh();
+    return keeper().doctor(provider.all);
+  });
+  await reports.show('Doctor', report.markdown);
 }
 
 async function openVault(): Promise<void> {
-  const root = keeper().vaultRoot;
-  await vscode.env.openExternal(vscode.Uri.file(root));
+  await vscode.env.openExternal(vscode.Uri.file(keeper().vaultRoot));
 }
 
-async function showStorage(): Promise<void> {
+async function showStorage(reports: Reports): Promise<void> {
   const env = currentEnv();
   const config = vscode.workspace.getConfiguration('sessionkeeper');
   const homeOverride = config.get<string>('claudeHome')?.trim() || undefined;
   const k = keeper();
 
-  await openMarkdown(
+  await reports.show(
+    'Storage',
     [
       `# ${l10n.t('Storage locations')}`,
       '',
@@ -255,9 +429,9 @@ async function showStorage(): Promise<void> {
       `- Claude Code (${l10n.t('config')}): \`${claudeHome(env, homeOverride)}\``,
       `- Claude ${l10n.t('desktop app')}: \`${claudeDesktopSessionsDir(env) ?? '—'}\``,
       `- Codex: \`${codexSessionsDir(env)}\``,
-      `- ${l10n.t('Vault')}: \`${k.vaultRoot}\` (${formatBytes(k.vaultBytes())})`,
+      `- ${l10n.t('Vault')}: \`${k.vaultRoot}\` (${formatBytes(await k.vaultBytes())})`,
       '',
-      l10n.t('SessionKeeper only reads the folders above. It only ever writes inside the vault.'),
+      l10n.t('SessionKeeper only reads the folders above. It only writes inside the vault, unless you ask it to restore a session.'),
     ].join('\n'),
   );
 }

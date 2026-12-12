@@ -1,5 +1,6 @@
 import * as fs from 'fs';
 import * as path from 'path';
+import type { Breathe } from './breathe';
 import {
   claudeMemoryDir,
   claudeProjectsDir,
@@ -12,7 +13,17 @@ import {
 
 export type Provider = 'claude-code' | 'codex';
 
-export type PartKind = 'main' | 'subagent' | 'tool-result';
+export type PartKind = 'main' | 'subagent' | 'tool-result' | 'memory' | 'other';
+
+/** Id con el que la memoria de un proyecto vive en el almacén, junto a sus sesiones. */
+export const MEMORY_ID = 'memory';
+export const MAIN_REL = 'main.jsonl';
+
+/** Temporales de una restauración cortada a medias (ver `restore.ts`): no son de la sesión. */
+const RESTORE_LEFTOVER = /\.sk-restore-\d+$/;
+
+/** Tope de niveles al recorrer la carpeta de una sesión: defensa, no un caso conocido. */
+const MAX_DEPTH = 12;
 
 export interface SessionPart {
   readonly kind: PartKind;
@@ -22,6 +33,8 @@ export interface SessionPart {
   readonly rel: string;
   readonly size: number;
   readonly mtimeMs: number;
+  /** El fichero ya no está en disco, pero hay copia suya en el almacén. */
+  readonly gone?: boolean;
 }
 
 export interface DiscoveredSession {
@@ -31,14 +44,47 @@ export interface DiscoveredSession {
   readonly parts: readonly SessionPart[];
   readonly totalBytes: number;
   readonly lastModified: number;
+  /** De dónde sale: `vault` cuando solo se ha encontrado en el almacén. */
+  readonly origin: 'disk' | 'vault';
+  readonly title?: string;
+  /** Carpeta de trabajo en la que se abrió la sesión, si la transcripción la dice. */
+  readonly cwd?: string;
 }
 
 export interface DiscoveryResult {
   readonly sessions: readonly DiscoveredSession[];
-  /** Carpetas `memory/` encontradas: artefacto propio, nunca una sesión (hallazgo T-12). */
-  readonly memoryDirs: readonly string[];
   /** Lo que no se pudo leer, con su motivo. Nunca se lanza: un proveedor roto no tumba al otro. */
   readonly warnings: readonly string[];
+}
+
+export interface DiscoverOptions {
+  readonly breathe?: Breathe;
+  /** Si se pasa, solo estas sesiones, como `<slug>/<id>` (la memoria es `<slug>/memory`). */
+  readonly only?: ReadonlySet<string>;
+}
+
+export function isMemory(session: { sessionId: string }): boolean {
+  return session.sessionId === MEMORY_ID;
+}
+
+export function sessionKey(session: { provider: Provider; projectSlug: string; sessionId: string }): string {
+  return `${session.provider}/${session.projectSlug}/${session.sessionId}`;
+}
+
+export function kindOf(rel: string, memory = false): PartKind {
+  if (memory) {
+    return 'memory';
+  }
+  if (rel === MAIN_REL) {
+    return 'main';
+  }
+  if (rel.startsWith('subagents/')) {
+    return 'subagent';
+  }
+  if (rel.startsWith('tool-results/')) {
+    return 'tool-result';
+  }
+  return 'other';
 }
 
 function statSafe(p: string): fs.Stats | undefined {
@@ -58,57 +104,101 @@ function readdirSafe(p: string, warnings: string[]): fs.Dirent[] {
   }
 }
 
-function filesIn(dir: string, kind: PartKind, relBase: string, warnings: string[]): SessionPart[] {
+/**
+ * Todos los ficheros de una carpeta, a cualquier profundidad.
+ *
+ * Hasta la 0.2 se leían solo los ficheros sueltos de `subagents/` y `tool-results/`. Claude Code
+ * guarda además `subagents/workflows/<id>/…`, `workflows/…` y el título puesto a mano, y todo eso
+ * se quedaba fuera sin decirlo: medido en un equipo real, 8.536 ficheros y 853 MB. Como la lista
+ * de carpetas cambia con cada versión de la herramienta, se copia lo que haya. Los enlaces
+ * simbólicos no se siguen: `isFile()` e `isDirectory()` dan falso para ellos.
+ */
+async function filesUnder(
+  root: string,
+  memory: boolean,
+  warnings: string[],
+  breathe: Breathe | undefined,
+): Promise<SessionPart[]> {
   const out: SessionPart[] = [];
-  const st = statSafe(dir);
-  if (!st?.isDirectory()) {
-    return out;
-  }
-  for (const entry of readdirSafe(dir, warnings)) {
-    if (!entry.isFile()) {
-      continue;
+  const walk = async (dir: string, rel: string, depth: number): Promise<void> => {
+    await breathe?.();
+    for (const entry of readdirSafe(dir, warnings)) {
+      const full = path.join(dir, entry.name);
+      const childRel = rel ? `${rel}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) {
+        if (depth >= MAX_DEPTH) {
+          warnings.push(`${full}: nested too deep, skipped`);
+          continue;
+        }
+        await walk(full, childRel, depth + 1);
+        continue;
+      }
+      if (!entry.isFile() || RESTORE_LEFTOVER.test(entry.name)) {
+        continue;
+      }
+      const st = statSafe(full);
+      if (st) {
+        out.push({ kind: kindOf(childRel, memory), path: full, rel: childRel, size: st.size, mtimeMs: st.mtimeMs });
+      }
     }
-    const full = path.join(dir, entry.name);
-    const fst = statSafe(full);
-    if (!fst) {
-      continue;
-    }
-    out.push({
-      kind,
-      path: full,
-      rel: `${relBase}/${entry.name}`,
-      size: fst.size,
-      mtimeMs: fst.mtimeMs,
-    });
+  };
+  if (statSafe(root)?.isDirectory()) {
+    await walk(root, '', 0);
   }
   return out;
 }
 
+function build(
+  provider: Provider,
+  projectSlug: string,
+  sessionId: string,
+  parts: SessionPart[],
+): DiscoveredSession {
+  return {
+    provider,
+    projectSlug,
+    sessionId,
+    parts,
+    totalBytes: parts.reduce((n, p) => n + p.size, 0),
+    lastModified: parts.reduce((n, p) => Math.max(n, p.mtimeMs), 0),
+    origin: 'disk',
+  };
+}
+
 /**
  * Descubre las sesiones de Claude Code. Una sesión es `<id>.jsonl` MÁS el directorio
- * hermano `<id>/` con `subagents/` y `tool-results/` (verificado en disco, ANALISIS §2.4):
- * copiar solo el `.jsonl` produce una copia falsa que aun así pasa una comprobación de hash.
+ * hermano `<id>/` entero: copiar solo el `.jsonl` produce una copia falsa que aun así pasa
+ * una comprobación de hash. La carpeta `memory/` de cada proyecto se devuelve como una
+ * entrada propia (`sessionId === 'memory'`): no es una sesión, pero es irremplazable.
  */
-export function discoverClaude(env: Env, homeOverride?: string): DiscoveryResult {
+export async function discoverClaude(
+  env: Env,
+  homeOverride?: string,
+  options: DiscoverOptions = {},
+): Promise<DiscoveryResult> {
+  const { breathe, only } = options;
   const warnings: string[] = [];
   const sessions: DiscoveredSession[] = [];
-  const memoryDirs: string[] = [];
   const projects = claudeProjectsDir(env, homeOverride);
 
   if (!statSafe(projects)?.isDirectory()) {
-    return { sessions, memoryDirs, warnings };
+    return { sessions, warnings };
   }
 
+  const wantedSlugs = only ? new Set([...only].map((k) => k.slice(0, k.lastIndexOf('/')))) : undefined;
+
   for (const projectEntry of readdirSafe(projects, warnings)) {
-    if (!projectEntry.isDirectory()) {
+    if (!projectEntry.isDirectory() || (wantedSlugs && !wantedSlugs.has(projectEntry.name))) {
       continue;
     }
     const slug = projectEntry.name;
     const projectDir = path.join(projects, slug);
 
-    const memory = claudeMemoryDir(env, slug, homeOverride);
-    if (statSafe(memory)?.isDirectory()) {
-      memoryDirs.push(memory);
+    if (!only || only.has(`${slug}/${MEMORY_ID}`)) {
+      const files = await filesUnder(claudeMemoryDir(env, slug, homeOverride), true, warnings, breathe);
+      if (files.length) {
+        sessions.push(build('claude-code', slug, MEMORY_ID, files));
+      }
     }
 
     for (const entry of readdirSafe(projectDir, warnings)) {
@@ -116,7 +206,7 @@ export function discoverClaude(env: Env, homeOverride?: string): DiscoveryResult
         continue;
       }
       const sessionId = entry.name.slice(0, -'.jsonl'.length);
-      if (!isSessionId(sessionId)) {
+      if (!isSessionId(sessionId) || (only && !only.has(`${slug}/${sessionId}`))) {
         continue;
       }
       const paths = claudeSessionPaths(env, slug, sessionId, homeOverride);
@@ -124,38 +214,34 @@ export function discoverClaude(env: Env, homeOverride?: string): DiscoveryResult
       if (!mainStat) {
         continue;
       }
-
-      const parts: SessionPart[] = [
-        {
-          kind: 'main',
-          path: paths.transcript,
-          rel: 'main.jsonl',
-          size: mainStat.size,
-          mtimeMs: mainStat.mtimeMs,
-        },
-        ...filesIn(paths.subagents, 'subagent', 'subagents', warnings),
-        ...filesIn(paths.toolResults, 'tool-result', 'tool-results', warnings),
-      ];
-
-      sessions.push({
-        provider: 'claude-code',
-        projectSlug: slug,
-        sessionId,
-        parts,
-        totalBytes: parts.reduce((n, p) => n + p.size, 0),
-        lastModified: parts.reduce((n, p) => Math.max(n, p.mtimeMs), 0),
+      const main: SessionPart = {
+        kind: 'main',
+        path: paths.transcript,
+        rel: MAIN_REL,
+        size: mainStat.size,
+        mtimeMs: mainStat.mtimeMs,
+      };
+      // Un fichero suelto que se llamara igual que la transcripción dentro del almacén la
+      // pisaría: se deja fuera y se dice.
+      const siblings = (await filesUnder(paths.dir, false, warnings, breathe)).filter((p) => {
+        if (p.rel !== MAIN_REL) {
+          return true;
+        }
+        warnings.push(`${p.path}: reserved name, skipped`);
+        return false;
       });
+      sessions.push(build('claude-code', slug, sessionId, [main, ...siblings]));
     }
 
     for (const name of NON_SESSION_DIRS) {
       const stray = path.join(projectDir, `${name}.jsonl`);
-      if (statSafe(stray)) {
-        warnings.push(`${stray}: nombre reservado, no se trata como sesión`);
+      if (!only && statSafe(stray)) {
+        warnings.push(`${stray}: reserved name, not treated as a session`);
       }
     }
   }
 
-  return { sessions, memoryDirs, warnings };
+  return { sessions, warnings };
 }
 
 /**
@@ -163,19 +249,20 @@ export function discoverClaude(env: Env, homeOverride?: string): DiscoveryResult
  * Los `.sqlite` de `~/.codex` quedan fuera de alcance a propósito: tienen WAL abierto y
  * copiarlos por rangos de bytes produce basura (hallazgo T-9).
  */
-export function discoverCodex(env: Env): DiscoveryResult {
+export async function discoverCodex(env: Env, options: DiscoverOptions = {}): Promise<DiscoveryResult> {
   const warnings: string[] = [];
   const sessions: DiscoveredSession[] = [];
   const root = codexSessionsDir(env);
   if (!statSafe(root)?.isDirectory()) {
-    return { sessions, memoryDirs: [], warnings };
+    return { sessions, warnings };
   }
 
-  const walk = (dir: string, depth: number): void => {
+  const walk = async (dir: string, depth: number): Promise<void> => {
+    await options.breathe?.();
     for (const entry of readdirSafe(dir, warnings)) {
       const full = path.join(dir, entry.name);
       if (entry.isDirectory() && depth < 3) {
-        walk(full, depth + 1);
+        await walk(full, depth + 1);
         continue;
       }
       if (!entry.isFile() || !entry.name.startsWith('rollout-') || !entry.name.endsWith('.jsonl')) {
@@ -186,17 +273,15 @@ export function discoverCodex(env: Env): DiscoveryResult {
         continue;
       }
       const sessionId = entry.name.slice('rollout-'.length, -'.jsonl'.length);
-      sessions.push({
-        provider: 'codex',
-        projectSlug: path.relative(root, dir).split(path.sep).join('-') || 'root',
-        sessionId,
-        parts: [{ kind: 'main', path: full, rel: 'main.jsonl', size: st.size, mtimeMs: st.mtimeMs }],
-        totalBytes: st.size,
-        lastModified: st.mtimeMs,
-      });
+      const slug = path.relative(root, dir).split(path.sep).join('-') || 'root';
+      sessions.push(
+        build('codex', slug, sessionId, [
+          { kind: 'main', path: full, rel: MAIN_REL, size: st.size, mtimeMs: st.mtimeMs },
+        ]),
+      );
     }
   };
 
-  walk(root, 0);
-  return { sessions, memoryDirs: [], warnings };
+  await walk(root, 0);
+  return { sessions, warnings };
 }

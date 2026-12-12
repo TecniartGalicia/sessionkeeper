@@ -15,12 +15,22 @@ export function readRange(file: string, start: number, length: number): Buffer {
   }
   const fd = fs.openSync(file, 'r');
   try {
-    const buf = Buffer.alloc(length);
-    const read = fs.readSync(fd, buf, 0, length, start);
-    return read === length ? buf : buf.subarray(0, read);
+    return readFrom(fd, start, length);
   } finally {
     fs.closeSync(fd);
   }
+}
+
+/** Lee por trozos con el fichero abierto una sola vez. Hay que cerrarlo. */
+export function openForRanges(file: string): { read(start: number, length: number): Buffer; close(): void } {
+  const fd = fs.openSync(file, 'r');
+  return { read: (start, length) => readFrom(fd, start, length), close: () => fs.closeSync(fd) };
+}
+
+function readFrom(fd: number, start: number, length: number): Buffer {
+  const buf = Buffer.alloc(length);
+  const read = length > 0 ? fs.readSync(fd, buf, 0, length, start) : 0;
+  return read === length ? buf : buf.subarray(0, read);
 }
 
 /** Cada cuántos bytes se coloca una sonda intermedia. */
@@ -52,16 +62,42 @@ export function probeOffsets(copiedBytes: number): number[] {
   return offsets;
 }
 
-export function probeMid(file: string, copiedBytes: number): string {
+export interface Probes {
+  readonly head: string;
+  readonly tail: string;
+  /** Vacía si el fichero es más corto que dos sondas. */
+  readonly mid: string;
+}
+
+/** Huellas de los primeros `copiedBytes` de lo que devuelva `read`. */
+function probe(read: (start: number, length: number) => Buffer, copiedBytes: number): Probes {
+  const head = sha256(read(0, Math.min(PROBE_BYTES, copiedBytes)));
+  const tailFrom = Math.max(0, copiedBytes - PROBE_BYTES);
+  const tail = sha256(read(tailFrom, copiedBytes - tailFrom));
   const offsets = probeOffsets(copiedBytes);
   if (!offsets.length) {
-    return '';
+    return { head, tail, mid: '' };
   }
   const hash = createHash('sha256');
   for (const offset of offsets) {
-    hash.update(readRange(file, offset, Math.min(PROBE_BYTES, copiedBytes - offset)));
+    hash.update(read(offset, Math.min(PROBE_BYTES, copiedBytes - offset)));
   }
-  return hash.digest('hex');
+  return { head, tail, mid: hash.digest('hex') };
+}
+
+/** Huellas de un fichero, abriéndolo una sola vez. */
+export function probeFile(file: string, copiedBytes: number): Probes {
+  const fd = fs.openSync(file, 'r');
+  try {
+    return probe((start, length) => readFrom(fd, start, length), copiedBytes);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/** Lo mismo cuando el contenido entero ya está en memoria. */
+export function probeBuffer(data: Buffer): Probes {
+  return probe((start, length) => data.subarray(start, start + length), data.length);
 }
 
 /** Cuánto se retrocede como máximo buscando una línea válida. */

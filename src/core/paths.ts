@@ -136,6 +136,38 @@ export function codexSessionsDir(env: Env): string {
   return p(env.platform).join(codexHome(env), 'sessions');
 }
 
+/**
+ * Dónde tiene que volver una parte de una sesión para que la herramienta la encuentre.
+ *
+ * Se calcula con la configuración de ahora y no con la ruta apuntada en el almacén: si la
+ * carpeta de Claude Code ha cambiado, `--resume` busca en la nueva; y un almacén en una carpeta
+ * compartida que alguien haya manipulado no puede decidir en qué sitio del disco se escribe.
+ */
+export function canonicalPartPath(
+  env: Env,
+  session: { provider: string; projectSlug: string; sessionId: string },
+  rel: string,
+  homeOverride?: string,
+): string {
+  const path = p(env.platform);
+  // `:` y `\\` son letras corrientes en un nombre de Linux; en Windows cambian de sitio el fichero.
+  const unsafe = env.platform === 'win32' ? /[\\/:\0]/ : /[/\0]/;
+  const safe = (segment: string): boolean =>
+    segment.length > 0 && segment !== '.' && segment !== '..' && !unsafe.test(segment);
+  const segments = rel.split('/');
+  if (!safe(session.projectSlug) || !safe(session.sessionId) || !segments.every(safe)) {
+    throw new Error(`unsafe path in the vault: ${session.projectSlug}/${session.sessionId}/${rel}`);
+  }
+  if (session.provider === 'codex') {
+    const day = session.projectSlug === 'root' ? [] : session.projectSlug.split('-');
+    return path.join(codexSessionsDir(env), ...day, `rollout-${session.sessionId}.jsonl`);
+  }
+  const project = path.join(claudeProjectsDir(env, homeOverride), session.projectSlug);
+  return rel === 'main.jsonl' && session.sessionId !== 'memory'
+    ? path.join(project, `${session.sessionId}.jsonl`)
+    : path.join(project, session.sessionId, ...segments);
+}
+
 /** Carpeta por defecto del almacén cuando el usuario no configura ninguna. */
 export function defaultVaultRoot(env: Env): string {
   const path = p(env.platform);

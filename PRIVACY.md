@@ -4,7 +4,7 @@
 
 ## What SessionKeeper reads
 
-- `~/.claude/projects/**` (or the folder in `CLAUDE_CONFIG_DIR`, or the one you set in `sessionkeeper.claudeHome`): session transcripts, subagent transcripts, spilled tool outputs and your `memory/` folder.
+- `~/.claude/projects/**` (or the folder in `CLAUDE_CONFIG_DIR`, or the one you set in `sessionkeeper.claudeHome`): session transcripts, everything in each session's own folder (subagents, workflows, tool outputs) and each project's `memory/` folder.
 - `~/.claude/settings.json` and `settings.local.json`: only the `cleanupPeriodDays` value, to tell you what is at risk.
 - `~/.claude/sessions/*.json`: only to check whether a session is running before restoring it.
 - `~/.codex/sessions/**`: only if you turn on `sessionkeeper.includeCodex`.
@@ -13,7 +13,7 @@ It reads these files. It does not modify them.
 
 ## What SessionKeeper writes
 
-- **The vault**, in the folder you choose (`sessionkeeper.vaultPath`) or the default location for your system. It contains gzip copies of your session files, a `meta.json` per session and a `gen.json` per version.
+- **The vault**, in the folder you choose (`sessionkeeper.vaultPath`) or the default location for your system. It contains gzip copies of your session files, a `meta.json` per session (with its title, its working folder and where each file was) and a `gen.json` per version.
 - **A file you asked to restore**, and only after saving a byte-for-byte copy of whatever was there into `_pre-restore/` inside the vault.
 
 Nothing else. Ever.

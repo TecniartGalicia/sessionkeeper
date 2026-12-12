@@ -1,6 +1,60 @@
 # Changelog
 
-Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/); versionado [SemVer](https://semver.org/lang/es/).
+Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [SemVer](https://semver.org/). Entries up to 0.2.2 are in Spanish.
+
+## [0.3.0] — 2026-12-12
+
+**Run a backup after updating.** Earlier versions did not copy everything the listing said they did;
+the next backup picks up what was missing, as long as it is still on disk.
+
+### Fixed
+- **Sessions were not copied whole.** Only loose files in `subagents/` and `tool-results/` were
+  read. Anything deeper (`subagents/workflows/…`) or elsewhere in the session folder (`workflows/`,
+  the title you gave it) was left out without a word. Now everything in the folder is copied.
+- **Project memory was never copied**, although the listing said so. Each project's `memory/` folder
+  now has its own entry, with versions, and can be restored.
+- **Continuous watching (Pro) did not start with VS Code**, only once the SessionKeeper view was
+  opened. It now starts on its own.
+- Changes that arrived while a copy was being made, and changes to anything other than a `.jsonl`
+  file, waited for the 3-minute timer. Small changes could wait up to 5 minutes. Both are now copied
+  within about a minute.
+- Entering a licence key did not turn on Codex until the window was reloaded.
+- Copying froze the editor, so progress was not shown and Cancel did nothing. It now runs in slices
+  and stops when asked, keeping what it had copied.
+- The size limit counted uncompressed bytes, so it was reached several times too early.
+- A session cut off mid-line stayed "changed since last backup" for ever and its last fragment was
+  never copied.
+- Restoring a session that had anything new and not yet copied failed altogether. Restoring one that
+  was partly intact wrote `.restored` duplicates of files that were already identical.
+- Exporting a Codex session to Markdown gave an empty document.
+- The Doctor counted sessions that only live in the vault as at risk and as cut short.
+- Two copies at once in the same window could trip over each other, and several windows opening after
+  a crash could all take over the vault together.
+- **A file rewritten while it was being copied, or edited somewhere in the middle, could end up as a
+  mix of old and new and be shown as backed up.** Everything but very large transcripts is now
+  compared in full, and what was copied is checked again if the file changed meanwhile.
+- A single unreadable file hid the whole list; a damaged copy was never made again; and a new version
+  left empty by a full disk hid the good one before it.
+- An empty lock file, left by a crash, blocked every backup until deleted by hand.
+
+### Added
+- Sessions are listed by title and grouped by project folder, most recent first.
+- A free warning when sessions without an up-to-date copy are a week away from Claude Code's
+  cleanup (`sessionkeeper.warnBeforeCleanup`).
+- If a session was rewritten on disk, you can choose which version to restore. `restore.mjs --all`
+  recovers every version without the extension.
+- Files that a session has lost since it was copied are detected, and can be put back.
+- Restore and export from the command palette, and a button to copy the `claude --resume` command.
+- `sessionkeeper.maxVaultSizeGB`: size limit of the vault, 10 GB by default and 0 for none. Copying
+  also stops when less than 1 GB is free.
+
+### Changed
+- The Doctor opens as a formatted, read-only page instead of an unsaved document.
+- Everything is in English by default and in Spanish when VS Code is. The Doctor, the export, error
+  messages, `RESTORE.md` and `restore.mjs` used to be in Spanish for everyone.
+- Restoring writes to the session folder of the current configuration, not to a path read from the
+  vault.
+- The vault format has not changed: 0.2.2 and 0.3.0 can read each other's copies.
 
 ## [0.2.2] — 2026-08-17
 

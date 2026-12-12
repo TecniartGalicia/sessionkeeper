@@ -6,7 +6,7 @@ import { backupSession, rebuildPart } from '../../core/backup';
 import { discoverClaude } from '../../core/discover';
 import { Keeper } from '../../service/keeper';
 import { discoverVault } from '../../core/vaultIndex';
-import { writeAtomic } from '../../core/vault';
+import { partDir, statePath, writeAtomic } from '../../core/vault';
 import { jsonl, line, makeSandbox, writeSession, type Sandbox } from './fixtures';
 
 const SESSION = '99999999-8888-4777-8666-555555555555';
@@ -28,48 +28,48 @@ describe('rescate de una sesión borrada', () => {
   });
   afterEach(() => box.dispose());
 
-  it('sigue apareciendo, restaurable, después de que el original desaparezca', () => {
+  it('sigue apareciendo, restaurable, después de que el original desaparezca', async () => {
     writeSession(box, SLUG, SESSION, { messages: 4, subagents: 1 });
     const keeper = keeperOf(box);
     const original = new Map(
-      discoverClaude(box.env, box.claudeHome).sessions[0].parts.map((p) => [p.rel, fs.readFileSync(p.path)]),
+      (await discoverClaude(box.env, box.claudeHome)).sessions[0].parts.map((p) => [p.rel, fs.readFileSync(p.path)]),
     );
-    keeper.backup(discoverClaude(box.env, box.claudeHome).sessions);
+    await keeper.backup((await discoverClaude(box.env, box.claudeHome)).sessions);
 
     // Se lleva la retención la sesión entera: fichero y directorio hermano.
     fs.rmSync(path.join(box.claudeHome, 'projects', SLUG, `${SESSION}.jsonl`));
     fs.rmSync(path.join(box.claudeHome, 'projects', SLUG, SESSION), { recursive: true, force: true });
-    assert.strictEqual(discoverClaude(box.env, box.claudeHome).sessions.length, 0, 'ya no está en el origen');
+    assert.strictEqual((await discoverClaude(box.env, box.claudeHome)).sessions.length, 0, 'ya no está en el origen');
 
-    const views = keeper.discover().views;
+    const views = (await keeper.discover()).views;
     assert.strictEqual(views.length, 1, 'pero SÍ tiene que seguir en la extensión');
     assert.strictEqual(views[0].status.state, 'orphan');
     assert.strictEqual(views[0].session.sessionId, SESSION);
 
-    const results = keeper.restore(views[0].session);
+    const results = await keeper.restore(views[0].session);
     assert.strictEqual(results.length, original.size, 'se restauran todas las partes');
     for (const result of results) {
       assert.deepStrictEqual(fs.readFileSync(result.target), original.get(result.rel), result.rel);
     }
   });
 
-  it('el diagnóstico nombra las sesiones que ya solo están en el almacén', () => {
+  it('el diagnóstico nombra las sesiones que ya solo están en el almacén', async () => {
     writeSession(box, SLUG, SESSION, { messages: 2 });
     const keeper = keeperOf(box);
-    keeper.backup(discoverClaude(box.env, box.claudeHome).sessions);
+    await keeper.backup((await discoverClaude(box.env, box.claudeHome)).sessions);
     fs.rmSync(path.join(box.claudeHome, 'projects', SLUG, `${SESSION}.jsonl`));
 
-    const report = keeper.doctor(keeper.discover().views.map((v) => v.session));
+    const report = await keeper.doctor((await keeper.discover()).views);
     assert.ok(
-      report.findings.some((f) => f.title.includes('solo existen aquí')),
+      report.findings.some((f) => f.title.includes('now exist only in the vault')),
       `el informe debería mencionarlas:\n${report.markdown}`,
     );
   });
 
-  it('se puede exportar a Markdown una sesión que ya no existe en disco', () => {
+  it('se puede exportar a Markdown una sesión que ya no existe en disco', async () => {
     writeSession(box, SLUG, SESSION, { messages: 2 });
     const keeper = keeperOf(box);
-    const sessions = discoverClaude(box.env, box.claudeHome).sessions;
+    const sessions = (await discoverClaude(box.env, box.claudeHome)).sessions;
     fs.writeFileSync(
       sessions[0].parts[0].path,
       jsonl([
@@ -77,19 +77,19 @@ describe('rescate de una sesión borrada', () => {
         { type: 'assistant', timestamp: '2026-08-01T10:00:05Z', message: { role: 'assistant', content: [{ type: 'text', text: 'hecho' }] } },
       ]),
     );
-    keeper.backup(discoverClaude(box.env, box.claudeHome).sessions);
+    await keeper.backup((await discoverClaude(box.env, box.claudeHome)).sessions);
     fs.rmSync(sessions[0].parts[0].path);
 
-    const view = keeper.discover().views[0];
-    const exported = keeper.export(view.session, 'prueba');
+    const view = (await keeper.discover()).views[0];
+    const exported = await keeper.export(view.session, 'prueba');
     assert.ok(exported.markdown.includes('arregla el login'), exported.markdown);
     assert.strictEqual(exported.messages, 2);
   });
 
-  it('el índice del almacén sobrevive a un meta.json ilegible sin tumbar el listado', () => {
+  it('el índice del almacén sobrevive a un meta.json ilegible sin tumbar el listado', async () => {
     writeSession(box, SLUG, SESSION, { messages: 2 });
     const keeper = keeperOf(box);
-    keeper.backup(discoverClaude(box.env, box.claudeHome).sessions);
+    await keeper.backup((await discoverClaude(box.env, box.claudeHome)).sessions);
 
     const metas: string[] = [];
     const walk = (dir: string): void => {
@@ -105,7 +105,7 @@ describe('rescate de una sesión borrada', () => {
     walk(keeper.vaultRoot);
     fs.writeFileSync(metas[0], 'esto no es json');
 
-    assert.deepStrictEqual(discoverVault(keeper.vaultRoot), [], 'lo ilegible se ignora, no revienta');
+    assert.deepStrictEqual((await discoverVault(keeper.vaultRoot)), [], 'lo ilegible se ignora, no revienta');
   });
 });
 
@@ -116,7 +116,7 @@ describe('integridad frente a cambios en el origen', () => {
   });
   afterEach(() => box.dispose());
 
-  it('detecta una reescritura DEL MEDIO que conserva tamaño y las dos puntas', () => {
+  it('detecta una reescritura DEL MEDIO que conserva tamaño y las dos puntas', async () => {
     writeSession(box, SLUG, SESSION, { messages: 1 });
     const transcript = path.join(box.claudeHome, 'projects', SLUG, `${SESSION}.jsonl`);
 
@@ -125,8 +125,8 @@ describe('integridad frente a cambios en el origen', () => {
     const lines = Array.from({ length: 400 }, (_, i) => JSON.stringify({ type: 'user', i, filler }));
     fs.writeFileSync(transcript, lines.join('\n') + '\n');
 
-    const session = discoverClaude(box.env, box.claudeHome).sessions[0];
-    backupSession(box.vault, session);
+    const session = (await discoverClaude(box.env, box.claudeHome)).sessions[0];
+    await backupSession(box.vault, session);
 
     // Se altera el centro conservando la longitud exacta y ambas puntas.
     const buf = fs.readFileSync(transcript);
@@ -134,40 +134,30 @@ describe('integridad frente a cambios en el origen', () => {
     buf.write('z'.repeat(10), middle);
     fs.writeFileSync(transcript, buf);
 
-    const again = discoverClaude(box.env, box.claudeHome).sessions[0];
-    const result = backupSession(box.vault, again);
+    const again = (await discoverClaude(box.env, box.claudeHome)).sessions[0];
+    const result = await backupSession(box.vault, again);
     const main = result.parts.find((p) => p.rel === 'main.jsonl');
     assert.strictEqual(main?.action, 'new-generation', `acción: ${main?.action} (${main?.reason})`);
-    assert.deepStrictEqual(rebuildPart(box.vault, again, 'main.jsonl'), buf, 'la copia nueva coincide con el disco');
+    assert.deepStrictEqual((await rebuildPart(box.vault, again, 'main.jsonl')), buf, 'la copia nueva coincide con el disco');
   });
 
-  it('un fallo de E/S en una parte no impide copiar las demás', () => {
+  it('un fallo de E/S en una parte no impide copiar las demás', async () => {
     writeSession(box, SLUG, SESSION, { messages: 2, subagents: 1 });
-    const session = discoverClaude(box.env, box.claudeHome).sessions[0];
+    const session = (await discoverClaude(box.env, box.claudeHome)).sessions[0];
 
-    // Se corrompe el estado de una parte para forzar un error al leerlo.
-    backupSession(box.vault, session);
-    const broken = path.join(box.vault, 'claude-code');
-    const states: string[] = [];
-    const walk = (dir: string): void => {
-      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-        const full = path.join(dir, entry.name);
-        if (entry.isDirectory()) {
-          walk(full);
-        } else if (entry.name === 'gen.json') {
-          states.push(full);
-        }
-      }
-    };
-    walk(broken);
-    fs.writeFileSync(states[0], '{roto');
+    await backupSession(box.vault, session);
+    // Una carpeta donde va el estado: ni se puede leer ni es un JSON dañado que se pueda rehacer.
+    const state = statePath(partDir(box.vault, session, 'main.jsonl'), 1);
+    fs.rmSync(state);
+    fs.mkdirSync(state);
+    fs.appendFileSync(session.parts[0].path, '{"a":1}\n');
 
-    const result = backupSession(box.vault, session);
+    const result = await backupSession(box.vault, session);
     assert.ok(result.parts.some((p) => p.action === 'error'), 'la parte rota se marca como error');
     assert.ok(result.parts.some((p) => p.action !== 'error'), 'las demás se procesan igual');
   });
 
-  it('reintenta el rename cuando el destino está ocupado un instante', () => {
+  it('reintenta el rename cuando el destino está ocupado un instante', async () => {
     const file = path.join(box.root, 'atomic.json');
     writeAtomic(file, '{"a":1}');
     // 200 escrituras seguidas del mismo fichero: en Windows es donde aparece el EPERM.
@@ -185,15 +175,15 @@ describe('restore.mjs con varias generaciones', () => {
   });
   afterEach(() => box.dispose());
 
-  it('recupera la generación más reciente, no la primera que liste el sistema', () => {
+  it('recupera la generación más reciente, no la primera que liste el sistema', async () => {
     writeSession(box, SLUG, SESSION, { messages: 3 });
     const keeper = keeperOf(box);
     const transcript = path.join(box.claudeHome, 'projects', SLUG, `${SESSION}.jsonl`);
-    keeper.backup(discoverClaude(box.env, box.claudeHome).sessions);
+    await keeper.backup((await discoverClaude(box.env, box.claudeHome)).sessions);
 
     const nuevo = jsonl([line('user', { generacion: 2 }), line('assistant', { generacion: 2 })]);
     fs.writeFileSync(transcript, nuevo);
-    keeper.backup(discoverClaude(box.env, box.claudeHome).sessions);
+    await keeper.backup((await discoverClaude(box.env, box.claudeHome)).sessions);
 
     const out = path.join(box.root, 'recuperado');
     execFileSync(process.execPath, [path.join(keeper.vaultRoot, 'restore.mjs'), keeper.vaultRoot, out], {

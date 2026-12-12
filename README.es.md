@@ -1,6 +1,6 @@
 # SessionKeeper
 
-**Tus sesiones de agente, a salvo.** SessionKeeper guarda una copia local y versionada de cada sesión de Claude Code —transcripción, subagentes y salidas grandes de herramientas— para que el día que la retención, una actualización o un fallo se las lleve, tú las sigas teniendo.
+**Tus sesiones de agente, a salvo.** SessionKeeper guarda una copia local y versionada de cada sesión de Claude Code —transcripción, subagentes, flujos de trabajo y salidas de herramientas— y de la memoria de cada proyecto, para que el día que la retención, una actualización o un fallo se las lleve, tú las sigas teniendo.
 
 **Instalar:** `code --install-extension argalla.sessionkeeper` · [Marketplace](https://marketplace.visualstudio.com/items?itemName=argalla.sessionkeeper) · [Open VSX](https://open-vsx.org/extension/argalla/sessionkeeper)
 
@@ -14,29 +14,33 @@ Esas transcripciones no son un chat: son las decisiones, los comandos, los inten
 
 ![Sesiones con su estado de copia](https://raw.githubusercontent.com/TecniartGalicia/sessionkeeper/main/media/shots/03-huerfana.png)
 
-*El árbol muestra el estado de cada sesión: el escudo verde es "copiada", y el icono naranja de archivo es una sesión que **ya no existe en el disco** — solo vive en el almacén, y se puede restaurar y exportar igualmente.*
+*Las sesiones salen por proyecto y por título, con el estado de cada una: el escudo verde es "copiada", y el icono naranja de archivo es una sesión que **ya no existe en el disco** — solo vive en el almacén, y se puede restaurar y exportar igualmente.*
 
 ![Informe del diagnóstico](https://raw.githubusercontent.com/TecniartGalicia/sessionkeeper/main/media/shots/04-doctor.png)
 
 ## Qué hace
 
-- **Copia la sesión entera, no solo el fichero.** Una sesión de Claude Code es `<id>.jsonl` **más** una carpeta hermana con `subagents/` y `tool-results/`. Si copias solo la transcripción te queda algo que parece completo y no lo está. SessionKeeper copia todo, y también tu carpeta `memory/`.
-- **De forma incremental.** Las transcripciones solo crecen, así que después de la primera copia cada ciclo guarda únicamente los bytes nuevos: normalmente kilobytes, en una fracción de segundo. Si un fichero se reescribe o se trunca en lugar de crecer, SessionKeeper lo detecta (vuelve a comprobar el principio, el final y sondas repartidas por lo ya copiado) y abre una versión nueva en vez de estropear la anterior.
-- **Restaura con cuidado.** Nunca escribe sobre un fichero existente sin guardar antes una copia byte a byte, se niega a tocar una sesión que está en marcha, y te avisa de que un duplicado en la carpeta equivocada hace que `claude --resume` responda que no la encuentra.
-- **Te dice qué está en riesgo.** El diagnóstico lista lo que caería fuera de tu ventana de retención, qué sesiones ya solo existen en el almacén, cuánto ocupa todo y si tus transcripciones contienen credenciales.
+- **Copia la sesión entera, no solo el fichero.** Una sesión de Claude Code es `<id>.jsonl` **más** una carpeta hermana con subagentes, flujos de trabajo y salidas de herramientas, a varios niveles de profundidad. Si copias solo la transcripción te queda algo que parece completo y no lo está. SessionKeeper copia todo lo que haya ahí, se llame como se llame, y también la carpeta `memory/` de cada proyecto.
+- **De forma incremental.** Las transcripciones solo crecen, así que después de la primera copia cada ciclo guarda únicamente los bytes nuevos: normalmente kilobytes, en una fracción de segundo. Si un fichero se reescribe o se trunca en lugar de crecer, SessionKeeper lo detecta (compara entero lo ya copiado, o por muestras repartidas en las transcripciones de más de 8 MB) y abre una versión nueva en vez de estropear la anterior.
+- **Restaura con cuidado.** Comprueba cada trozo antes de escribir nada; lo que ya está igual no lo toca; nunca escribe encima sin guardar antes una copia byte a byte; y una sesión en marcha no se toca jamás. Si la sesión se reescribió en el disco en algún momento, eliges qué versión quieres. También devuelve ficheros sueltos que le falten a una sesión que sigue ahí.
+- **Te avisa a tiempo.** Cuando hay sesiones sin copia al día a una semana del plazo de limpieza, sale un aviso en la barra de estado y, como mucho una vez al día, un mensaje. Se puede apagar.
+- **Te dice qué está en riesgo.** El diagnóstico lista lo que caería fuera de tu ventana de retención, qué sesiones ya solo existen en el almacén, cuáles han perdido ficheros y cuánto ocupa todo.
+- **No estorba.** La copia deja respirar al editor, enseña por dónde va y se puede cancelar; lo ya copiado se conserva. Se para al llegar al tamaño de almacén que fijes (10 GB por defecto) o cuando el disco está casi lleno, y nunca borra una copia para hacer sitio.
 - **Exporta a Markdown**, con las credenciales sustituidas.
 
 ## Qué no hace
 
 No es un visor de historial. Enseña lo justo para encontrar y rescatar una sesión: ni Mermaid, ni líneas temporales, ni etiquetas. Si lo que quieres es **navegar** por tu historial, [Codex History Viewer](https://marketplace.visualstudio.com/items?itemName=hiztam.codex-history-viewer) es gratuito, maduro y muy bueno justo en eso; los dos conviven sin problema.
 
+No cifra el almacén: las copias se leen igual que los originales. Si las necesitas cifradas, pon el almacén en una unidad cifrada.
+
 Tampoco promete que una sesión restaurada se pueda reanudar. Restaurar te devuelve los bytes; que la herramienta los reabra es cosa suya.
 
 ## Pro
 
-Todo lo anterior es gratis, para siempre. **Pro añade dos cosas**, por **12 € de pago único** (7 € con el código `LANZAMIENTO` hasta el 14 de septiembre de 2026):
+Todo lo anterior es gratis, para siempre. **Pro añade dos cosas**, por **12 € de pago único**:
 
-- **Vigilancia continua** — las sesiones se copian mientras trabajas, sin pulsar nada: cada cambio queda copiado **como muy tarde 60 segundos después** (antes, a los 5 s, en cuanto la sesión se calma).
+- **Vigilancia continua** — desde que arranca VS Code, las sesiones se copian mientras trabajas, sin pulsar nada y sin abrir la vista. Cada cambio espera unos segundos, o hasta un minuto si es pequeño, para no hacer una copia por línea.
 - **Codex como segundo origen** — `~/.codex/sessions` junto a Claude Code.
 
 `SessionKeeper Pro: conseguir una licencia` abre el pago ([Polar](https://polar.sh) es el merchant of record: factura y liquida el IVA). Una clave activa **tres** equipos, y puedes liberar una activación desde tu portal de cliente de Polar.

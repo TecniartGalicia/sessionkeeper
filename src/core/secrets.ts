@@ -1,3 +1,5 @@
+import { msg, t } from './i18n';
+
 /**
  * Detección de credenciales en las transcripciones.
  *
@@ -12,6 +14,9 @@
  *
  * Criterio de diseño: un aviso que salta con cualquier ruta temporal es un aviso que se
  * ignora. Los patrones van anclados a formatos reales y los valores de ejemplo se descartan.
+ *
+ * Toda repetición delante de un ancla lleva tope: en un volcado base64url, con un guion cada
+ * pocas letras, un `*` sin límite vuelve a empezar en cada guion y el coste es cuadrático.
  */
 
 export interface SecretPattern {
@@ -31,31 +36,31 @@ export interface SecretPattern {
 const PLACEHOLDER = /(?:^|[^a-z0-9])(?:your|tu|my|mi|example|ejemplo|placeholder|changeme|xxx+|test|dummy|fake|sample|aqui|here|todo|redacted|\.\.\.)(?:[^a-z0-9]|$)/i;
 
 export const SECRET_PATTERNS: readonly SecretPattern[] = [
-  { id: 'aws-key', label: 'clave de AWS', re: /\bAKIA[0-9A-Z]{16}\b/ },
-  { id: 'github-token', label: 'token de GitHub', re: /\bgh[pousr]_[A-Za-z0-9]{36,}\b/ },
-  { id: 'github-pat', label: 'token de GitHub (fine-grained)', re: /\bgithub_pat_[A-Za-z0-9_]{22,}\b/ },
-  { id: 'anthropic-key', label: 'clave de Anthropic', re: /\bsk-ant-[A-Za-z0-9_-]{20,}\b/ },
-  { id: 'openai-key', label: 'clave de OpenAI', re: /\bsk-(?:proj-)?[A-Za-z0-9]{32,}\b/ },
-  { id: 'slack-token', label: 'token de Slack', re: /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/ },
-  { id: 'google-key', label: 'clave de Google', re: /\bAIza[0-9A-Za-z_-]{33,}/ },
-  { id: 'stripe-key', label: 'clave de Stripe', re: /\b[rs]k_live_[A-Za-z0-9]{20,}\b/ },
-  { id: 'npm-token', label: 'token de npm', re: /\bnpm_[A-Za-z0-9]{36}\b/ },
-  { id: 'private-key', label: 'clave privada', re: /-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----/ },
-  { id: 'jwt', label: 'JWT', re: /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/ },
+  { id: 'aws-key', label: msg('AWS key'), re: /\bAKIA[0-9A-Z]{16}\b/ },
+  { id: 'github-token', label: msg('GitHub token'), re: /\bgh[pousr]_[A-Za-z0-9]{36,}\b/ },
+  { id: 'github-pat', label: msg('GitHub token (fine-grained)'), re: /\bgithub_pat_[A-Za-z0-9_]{22,}\b/ },
+  { id: 'anthropic-key', label: msg('Anthropic key'), re: /\bsk-ant-[A-Za-z0-9_-]{20,}\b/ },
+  { id: 'openai-key', label: msg('OpenAI key'), re: /\bsk-(?:proj-)?[A-Za-z0-9]{32,}\b/ },
+  { id: 'slack-token', label: msg('Slack token'), re: /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/ },
+  { id: 'google-key', label: msg('Google key'), re: /\bAIza[0-9A-Za-z_-]{33,}/ },
+  { id: 'stripe-key', label: msg('Stripe key'), re: /\b[rs]k_live_[A-Za-z0-9]{20,}\b/ },
+  { id: 'npm-token', label: msg('npm token'), re: /\bnpm_[A-Za-z0-9]{36}\b/ },
+  { id: 'private-key', label: msg('private key'), re: /-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----/ },
+  { id: 'jwt', label: msg('JWT'), re: /\beyJ[A-Za-z0-9_-]{10,512}\.[A-Za-z0-9_-]{10,8192}\.[A-Za-z0-9_-]{10,1024}\b/ },
   {
     id: 'bearer',
-    label: 'cabecera Authorization',
+    label: msg('Authorization header'),
     re: /\bAuthorization\s*:\s*(?:Bearer|Basic|token)\s+[A-Za-z0-9._~+/=-]{16,}/i,
   },
   {
     id: 'uri-credentials',
-    label: 'contraseña en una URL',
-    re: /\b[a-z][a-z0-9+.-]*:\/\/[^\s:@/]+:[^\s:@/]{4,}@[^\s/]+/i,
+    label: msg('password in a URL'),
+    re: /\b[a-z][a-z0-9+.-]{0,30}:\/\/[^\s:@/]{1,256}:[^\s:@/]{4,256}@[^\s/]+/i,
   },
   {
     id: 'env-assign',
-    label: 'variable con secreto',
-    re: /\b[A-Za-z0-9_.-]*(?:SECRET|PASSWORD|PASSWD|PASSPHRASE|API[_-]?KEY|ACCESS[_-]?TOKEN|AUTH[_-]?TOKEN|PRIVATE[_-]?KEY|CLIENT[_-]?SECRET)[A-Za-z0-9_.-]*\s*[=:]\s*["']?([^\s"',;}]{8,})/i,
+    label: msg('variable holding a secret'),
+    re: /\b[A-Za-z0-9_.-]{0,64}(?:SECRET|PASSWORD|PASSWD|PASSPHRASE|API[_-]?KEY|ACCESS[_-]?TOKEN|AUTH[_-]?TOKEN|PRIVATE[_-]?KEY|CLIENT[_-]?SECRET)[A-Za-z0-9_.-]{0,64}\s{0,8}[=:]\s{0,8}["']?([^\s"',;}]{8,})/i,
     loose: true,
   },
 ];
@@ -92,7 +97,7 @@ export function scanText(text: string): SecretHit[] {
       }
     }
     if (count) {
-      hits.push({ id: pattern.id, label: pattern.label, count });
+      hits.push({ id: pattern.id, label: t(pattern.label), count });
     }
   }
   return hits;
